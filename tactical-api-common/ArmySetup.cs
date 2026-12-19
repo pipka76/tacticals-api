@@ -9,4 +9,6 @@ public class ArmySetup
     public int TowerCrateCount { set; get; }
     public int TurretCrateCount { set; get; }
     public int GrenadeCrateCount { set; get; }
+    public int SandbagCrateCount { set; get; }
+    public int TrenchCrateCount { set; get; }
 }
