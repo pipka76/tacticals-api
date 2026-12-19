@@ -16,6 +16,7 @@ public class GameServerManager : IHostedService
     private readonly ILogger<GameServerManager> _logger;
     private readonly GameServerOptions _options;
     private readonly string _workingDirectory;
+    private readonly string _executablePath;
     private readonly object _lock = new();
     private readonly Dictionary<Guid, GameInstance> _instances = new();
     private readonly CancellationTokenSource _watchdogCts = new();
@@ -26,6 +27,20 @@ public class GameServerManager : IHostedService
         _logger = logger;
         _options = options.Value;
         _workingDirectory = Path.GetFullPath(Path.Combine(env.ContentRootPath, _options.WorkingDirectory));
+        _executablePath = ResolveExecutable(_options.ExecutablePath, _workingDirectory);
+    }
+
+    /// <summary>
+    /// A relative path to the game server (with a directory part, e.g. "./tacticals-server") is
+    /// relative to the working directory. Process.Start doesn't do this itself: it looks for it next
+    /// to the API and in the API's current directory, never in ProcessStartInfo.WorkingDirectory.
+    /// A bare name is left for the PATH lookup.
+    /// </summary>
+    private static string ResolveExecutable(string path, string workingDirectory)
+    {
+        if (Path.IsPathRooted(path) || !path.Contains('/') && !path.Contains(Path.DirectorySeparatorChar))
+            return path;
+        return Path.GetFullPath(Path.Combine(workingDirectory, path));
     }
 
     /// <summary>
@@ -205,7 +220,7 @@ public class GameServerManager : IHostedService
 
         var process = new Process()
         {
-            StartInfo = new ProcessStartInfo(_options.ExecutablePath, args)
+            StartInfo = new ProcessStartInfo(_executablePath, args)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -240,14 +255,22 @@ public class GameServerManager : IHostedService
         };
         process.Exited += (_, _) => OnExited(instance);
 
+        if (Path.IsPathRooted(_executablePath) && !File.Exists(_executablePath))
+        {
+            _logger.LogError("Game server executable not found at {Exe} (GameServers:ExecutablePath {Configured}, relative to GameServers:WorkingDirectory {Dir})",
+                _executablePath, _options.ExecutablePath, _workingDirectory);
+            process.Dispose();
+            return null;
+        }
+
         try
         {
-            _logger.LogInformation("Starting game server for battle {BattleId} on port {Port}: {Exe} {Args}", battleId, port, _options.ExecutablePath, args);
+            _logger.LogInformation("Starting game server for battle {BattleId} on port {Port}: {Exe} {Args} (in {Dir})", battleId, port, _executablePath, args, _workingDirectory);
             process.Start();
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to start game server process {Exe}", _options.ExecutablePath);
+            _logger.LogError(ex, "Failed to start game server process {Exe}", _executablePath);
             process.Dispose();
             return null;
         }
