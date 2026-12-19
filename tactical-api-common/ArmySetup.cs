@@ -6,4 +6,7 @@ public class ArmySetup
     public int TruckCount { set; get; }
     public int HeliCount { set; get; }
     public int ArtiCount { set; get; }
+    public int TowerCrateCount { set; get; }
+    public int TurretCrateCount { set; get; }
+    public int GrenadeCrateCount { set; get; }
 }
