@@ -19,6 +19,8 @@ public class BattleRegistry
 	private static ConcurrentDictionary<Guid, Battle> _battles = new();
 	private static readonly object _registerLock = new();
 	public const int MAX_PLAYERS = 4;
+	/// <summary>The game has three teams: a fourth player shares one, which a bot can't.</summary>
+	public const int MAX_PLAYERS_WITH_BOTS = 3;
 
 	/// <summary>Creates a battle owned by (and already joined by) the caller; null if the name is taken.</summary>
 	public static Battle RegisterNewBattle(string name, string mapName, Guid ownerId, string ownerName)
@@ -55,7 +57,7 @@ public class BattleRegistry
 			if (battle.Peers.Any(p => p.Id == profileId))
 				return BattleResult.Ok;
 
-			if (battle.IsRunning || battle.Peers.Count >= MAX_PLAYERS)
+			if (battle.IsRunning || battle.Peers.Count >= MaxPlayers(battle))
 				return BattleResult.Conflict;
 
 			battle.Peers.Add(new Peer() { Id = profileId, Name = name, IsReady = false });
@@ -82,6 +84,48 @@ public class BattleRegistry
 
 			battle.Peers.RemoveAll(p => p.Id == profileId);
 			return BattleResult.Ok;
+		}
+	}
+
+	private static int MaxPlayers(Battle battle) => battle.Peers.Any(p => p.IsBot) ? MAX_PLAYERS_WITH_BOTS : MAX_PLAYERS;
+
+	/// <summary>Owner only, before the start: a bot takes a player's place. It is ready from the beginning.</summary>
+	public static BattleResult AddBot(Guid id, Guid callerId)
+	{
+		if (!_battles.TryGetValue(id, out Battle battle))
+			return BattleResult.NotFound;
+
+		lock (battle)
+		{
+			if (battle.Owner != callerId)
+				return BattleResult.Forbidden;
+
+			if (battle.IsRunning || battle.Peers.Count >= MAX_PLAYERS_WITH_BOTS)
+				return BattleResult.Conflict;
+
+			int number = 1;
+			while (battle.Peers.Any(p => p.IsBot && p.Name == $"Bot {number}"))
+				number++;
+			battle.Peers.Add(new Peer() { Id = Guid.NewGuid(), Name = $"Bot {number}", IsReady = true, IsBot = true });
+			return BattleResult.Ok;
+		}
+	}
+
+	/// <summary>Owner only, before the start. Removes bots alone, never a player.</summary>
+	public static BattleResult RemoveBot(Guid id, Guid callerId, Guid botId)
+	{
+		if (!_battles.TryGetValue(id, out Battle battle))
+			return BattleResult.NotFound;
+
+		lock (battle)
+		{
+			if (battle.Owner != callerId)
+				return BattleResult.Forbidden;
+
+			if (battle.IsRunning)
+				return BattleResult.Conflict;
+
+			return battle.Peers.RemoveAll(p => p.IsBot && p.Id == botId) > 0 ? BattleResult.Ok : BattleResult.NotFound;
 		}
 	}
 

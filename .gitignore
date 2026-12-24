@@ -4,3 +4,5 @@ tacticals-api-server/obj/
 tacticals-api-server/bin/
 /tacticals-api-server/tacticals-api-server.csproj.user
 tactical-api-server/.idea/
+tacticals-bot-server/obj/
+tacticals-bot-server/bin/

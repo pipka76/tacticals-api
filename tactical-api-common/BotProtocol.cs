@@ -1,0 +1,178 @@
+using System.Text.Json.Serialization;
+
+namespace tacticals_api_server.Domain.Bots;
+
+/// <summary>
+/// Contract between a battle's game server and the Bot server. The game server always calls:
+/// POST bot/start once per bot (what the battlefield is like, answered with the army it brings),
+/// POST bot/turn about once a second (what its team knows now, answered with orders) and
+/// POST bot/end. Authenticated with "Authorization: Bearer" and the secret both are configured with.
+/// Coordinates are world metres, X and Z of the game (Z is Y here).
+/// </summary>
+public static class BotProtocol
+{
+    /// <summary>Raise it with any change an older peer would misread; bot/start refuses another one.</summary>
+    public const int Version = 1;
+
+    // Environment variables the API sets on the game server process.
+    public const string UrlEnv = "TACTICALS_BOT_URL";
+    public const string SecretEnv = "TACTICALS_BOT_SECRET";
+
+    public const string StartPath = "bot/start";
+    public const string TurnPath = "bot/turn";
+    public const string EndPath = "bot/end";
+}
+
+public readonly record struct BotPoint(float X, float Y)
+{
+    public float DistanceTo(BotPoint other) => MathF.Sqrt((X - other.X) * (X - other.X) + (Y - other.Y) * (Y - other.Y));
+}
+
+/// <summary>
+/// The map in square cells of CellSize metres; cell (x, y) is at index y * Width + x of each array.
+/// </summary>
+public class BotMap
+{
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public float CellSize { get; set; }
+    /// <summary>Metres, rounded.</summary>
+    public short[] Heights { get; set; } = [];
+    /// <summary>Whether ground units can go there: '1' or '0' per cell.</summary>
+    public string Passable { get; set; } = string.Empty;
+    /// <summary>Whether trees grow there: '1' or '0' per cell.</summary>
+    public string Forest { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// A bot joins a battle. Its team and the bases are only decided once everyone has deployed, so they
+/// come with each turn. Sent again for the same session when the Bot server has forgotten it.
+/// </summary>
+public class BotStartRequest
+{
+    public int Version { get; set; }
+    public Guid Session { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public BotMap Map { get; set; } = new();
+    /// <summary>The villagers' camp, if the map has one.</summary>
+    public BotPoint? Camp { get; set; }
+}
+
+public class BotStartReply
+{
+    public ArmySetup Army { get; set; } = new();
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum BotUnitKind { Soldier, Tank, Heli, Artillery }
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum BotUnitState
+{
+    Idle,
+    Moving,
+    Patrolling,
+    Fighting,
+    /// <summary>On his way into something.</summary>
+    Boarding,
+    /// <summary>Inside something, or at a gun: takes no orders himself.</summary>
+    Inside,
+    /// <summary>Anything else that is under way.</summary>
+    Busy,
+}
+
+/// <summary>A living unit of the bot's own team.</summary>
+public class BotUnit
+{
+    public string Id { get; set; } = string.Empty;
+    public BotUnitKind Kind { get; set; }
+    public BotPoint Position { get; set; }
+    public BotUnitState State { get; set; }
+    /// <summary>What he is inside of, if anything.</summary>
+    public string? Carrier { get; set; }
+    /// <summary>How many are aboard.</summary>
+    public int Passengers { get; set; }
+}
+
+/// <summary>The team's own vehicle standing empty, where the team believes it is.</summary>
+public class BotVehicle
+{
+    public string Id { get; set; } = string.Empty;
+    public BotUnitKind Kind { get; set; }
+    public BotPoint Position { get; set; }
+}
+
+/// <summary>An enemy the team knows of: in sight now, or where it was last seen.</summary>
+public class BotEnemy
+{
+    public string Id { get; set; } = string.Empty;
+    public BotUnitKind Kind { get; set; }
+    public BotPoint Position { get; set; }
+    public bool InSight { get; set; }
+    /// <summary>Seconds since it went out of sight (or has been in it).</summary>
+    public float Age { get; set; }
+}
+
+/// <summary>A villager in sight who hasn't joined anyone.</summary>
+public class BotVillager
+{
+    public string Id { get; set; } = string.Empty;
+    public BotPoint Position { get; set; }
+}
+
+public class BotBase
+{
+    public BotPoint Position { get; set; }
+    public bool IsMine { get; set; }
+    /// <summary>Taken for good, as far as the team knows.</summary>
+    public bool HasFallen { get; set; }
+    /// <summary>How far its capture has got (0-1), if the team knows of one.</summary>
+    public float CaptureProgress { get; set; }
+}
+
+public class BotTurnRequest
+{
+    public Guid Session { get; set; }
+    /// <summary>Seconds since the battle began.</summary>
+    public double Time { get; set; }
+    public List<BotUnit> Units { get; set; } = [];
+    public List<BotVehicle> Vehicles { get; set; } = [];
+    public List<BotEnemy> Enemies { get; set; } = [];
+    public List<BotVillager> Villagers { get; set; } = [];
+    public List<BotBase> Bases { get; set; } = [];
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum BotOrderKind
+{
+    /// <summary>Units go through all of Points and form up around the last.</summary>
+    Move,
+    /// <summary>Units go round Points until told otherwise.</summary>
+    Patrol,
+    /// <summary>Units get into Target.</summary>
+    Board,
+    /// <summary>Everyone inside Units gets out towards the first of Points.</summary>
+    Exit,
+    /// <summary>Every fully crewed gun of the team in range shells the first of Points. Units is ignored.</summary>
+    Fire,
+    /// <summary>Soldiers stop and watch towards the first of Points through binoculars, holding fire.</summary>
+    Spot,
+}
+
+public class BotOrder
+{
+    public BotOrderKind Kind { get; set; }
+    public List<string> Units { get; set; } = [];
+    public string? Target { get; set; }
+    public List<BotPoint> Points { get; set; } = [];
+}
+
+public class BotTurnReply
+{
+    public List<BotOrder> Orders { get; set; } = [];
+}
+
+public class BotEndRequest
+{
+    public Guid Session { get; set; }
+}

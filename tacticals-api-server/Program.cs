@@ -12,6 +12,7 @@ builder.Services.AddMvc();
 builder.Services.AddDbContext<ApiDatabaseContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("Tacticals") ?? "Data Source=tacticals.db"));
 builder.Services.Configure<GameServerOptions>(builder.Configuration.GetSection(GameServerOptions.Section));
+builder.Services.Configure<BotServerOptions>(builder.Configuration.GetSection(BotServerOptions.Section));
 builder.Services.AddSingleton<GameServerManager>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<GameServerManager>());
 

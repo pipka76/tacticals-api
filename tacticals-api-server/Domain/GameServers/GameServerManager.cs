@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
+using tacticals_api_server.Domain.Bots;
 
 namespace tacticals_api_server.Domain.GameServers;
 
@@ -15,6 +16,7 @@ public class GameServerManager : IHostedService
 {
     private readonly ILogger<GameServerManager> _logger;
     private readonly GameServerOptions _options;
+    private readonly BotServerOptions _bots;
     private readonly string _workingDirectory;
     private readonly string _executablePath;
     private readonly object _lock = new();
@@ -22,13 +24,17 @@ public class GameServerManager : IHostedService
     private readonly CancellationTokenSource _watchdogCts = new();
     private Task? _watchdog;
 
-    public GameServerManager(ILogger<GameServerManager> logger, IOptions<GameServerOptions> options, IHostEnvironment env)
+    public GameServerManager(ILogger<GameServerManager> logger, IOptions<GameServerOptions> options, IOptions<BotServerOptions> bots, IHostEnvironment env)
     {
         _logger = logger;
         _options = options.Value;
+        _bots = bots.Value;
         _workingDirectory = Path.GetFullPath(Path.Combine(env.ContentRootPath, _options.WorkingDirectory));
         _executablePath = ResolveExecutable(_options.ExecutablePath, _workingDirectory);
     }
+
+    /// <summary>Whether game servers can be given bots: a Bot server is configured.</summary>
+    public bool HasBotServer => _bots.IsConfigured;
 
     /// <summary>
     /// A relative path to the game server (with a directory part, e.g. "./tacticals-server") is
@@ -235,6 +241,11 @@ public class GameServerManager : IHostedService
             },
             EnableRaisingEvents = true
         };
+        if (_bots.IsConfigured)
+        {
+            process.StartInfo.Environment[BotProtocol.UrlEnv] = _bots.Url;
+            process.StartInfo.Environment[BotProtocol.SecretEnv] = _bots.Secret;
+        }
 
         process.OutputDataReceived += (_, e) =>
         {

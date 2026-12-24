@@ -20,6 +20,8 @@ public record Peer
     public Guid Id { set; get; }
     public string Name { set; get; }
     public bool IsReady { set; get; }
+    // Played by the Bot server: no profile behind the id, always ready.
+    public bool IsBot { set; get; }
 }
 
 /// <summary>

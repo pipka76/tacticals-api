@@ -92,6 +92,40 @@ public class BattleController : Controller
     }
 
     /// <summary>
+    /// Owner only: adds a bot to a battle that hasn't started. 409 when it is full, 503 when no Bot
+    /// server is configured.
+    /// </summary>
+    [HttpPut]
+    [Route("battle/addbot")]
+    public IActionResult AddBot(Guid id)
+    {
+        var profileId = AuthTokens.GetProfileId(Request);
+        if (profileId == null)
+            return Unauthorized();
+
+        _logger.LogDebug($"AddBot: {id} {profileId}");
+
+        if (!_gameServers.HasBotServer)
+            return StatusCode((int)HttpStatusCode.ServiceUnavailable);
+
+        return ToResponse(BattleRegistry.AddBot(id, profileId.Value));
+    }
+
+    /// <summary>Owner only: takes a bot out of a battle that hasn't started.</summary>
+    [HttpPut]
+    [Route("battle/removebot")]
+    public IActionResult RemoveBot(Guid id, Guid botId)
+    {
+        var profileId = AuthTokens.GetProfileId(Request);
+        if (profileId == null)
+            return Unauthorized();
+
+        _logger.LogDebug($"RemoveBot: {id} {profileId} {botId}");
+
+        return ToResponse(BattleRegistry.RemoveBot(id, profileId.Value, botId));
+    }
+
+    /// <summary>
     /// Owner only, once every player is ready. Launches the battle's dedicated game server and
     /// returns the endpoint plus the owner's join ticket. Calling it again for a running battle
     /// returns the same endpoint with a fresh ticket.
