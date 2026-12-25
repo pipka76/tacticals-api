@@ -80,7 +80,11 @@ public class GameServerManager : IHostedService
         if (completed == ready && ready.Result)
             return instance;
 
-        _logger.LogWarning("Game server for battle {BattleId} did not become ready", battleId);
+        if (completed == ready)
+            _logger.LogWarning("Game server for battle {BattleId} exited before it was ready", battleId);
+        else
+            _logger.LogWarning("Game server for battle {BattleId} didn't print \"{Marker}\" within {Seconds} s, killing it",
+                battleId, _options.ReadyMarker, _options.StartupTimeoutSeconds);
         Stop(battleId);
         return null;
     }
@@ -276,7 +280,8 @@ public class GameServerManager : IHostedService
 
         try
         {
-            _logger.LogInformation("Starting game server for battle {BattleId} on port {Port}: {Exe} {Args} (in {Dir})", battleId, port, _executablePath, args, _workingDirectory);
+            _logger.LogInformation("Starting game server for battle {BattleId} on port {Port}: {Exe} {Args} (in {Dir}), Bot server {BotServer}",
+                battleId, port, _executablePath, args, _workingDirectory, _bots.IsConfigured ? _bots.Url : "not configured");
             process.Start();
         }
         catch (Exception ex)

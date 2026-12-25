@@ -15,6 +15,8 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
         public readonly string Name = name;
         public readonly IBotBrain Brain = brain;
         public DateTime LastUsedUtc = DateTime.UtcNow;
+        public int Turns;
+        public int Orders;
     }
 
     private readonly ConcurrentDictionary<Guid, Session> _sessions = new();
@@ -28,7 +30,8 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
         IBotBrain brain = new RuleBrain();
         var army = brain.Start(request);
         _sessions[request.Session] = new Session(request.Name, brain);
-        logger.LogInformation("{Name} starts, session {Session}", request.Name, request.Session);
+        logger.LogInformation("{Name} starts, session {Session}, map {Width}x{Height}, army: {Soldiers} soldiers, {Tanks} tanks, {Artillery} artillery",
+            request.Name, request.Session, request.Map.Width, request.Map.Height, army.SoldierCount, army.TankCount, army.ArtiCount);
         return army;
     }
 
@@ -36,13 +39,20 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
     public List<BotOrder>? Turn(BotTurnRequest request)
     {
         if (!_sessions.TryGetValue(request.Session, out var session))
+        {
+            logger.LogWarning("Turn for unknown session {Session}, the game server has to start it again", request.Session);
             return null;
+        }
 
         // A turn the game server gave up on may still be running when the next one comes.
         lock (session)
         {
             session.LastUsedUtc = DateTime.UtcNow;
             var orders = session.Brain.Turn(request);
+            if (session.Turns++ == 0)
+                logger.LogInformation("{Name} plays its first turn, session {Session}: {Units} units, {Orders} orders",
+                    session.Name, request.Session, request.Units.Count, orders.Count);
+            session.Orders += orders.Count;
             if (orders.Count > 0)
                 logger.LogDebug("{Name} {Time:0}s: {Orders}", session.Name, request.Time,
                     string.Join("; ", orders.Select(o => $"{o.Kind} {string.Join(',', o.Units)} {o.Target} {o.Points.LastOrDefault()}")));
@@ -53,7 +63,7 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
     public void End(Guid id)
     {
         if (_sessions.TryRemove(id, out var session))
-            logger.LogInformation("{Name} ends, session {Session}", session.Name, id);
+            logger.LogInformation("{Name} ends, session {Session}, after {Turns} turns and {Orders} orders", session.Name, id, session.Turns, session.Orders);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -64,7 +74,7 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
             while (await timer.WaitForNextTickAsync(stoppingToken))
                 foreach (var (id, session) in _sessions)
                     if (DateTime.UtcNow - session.LastUsedUtc > _timeout && _sessions.TryRemove(id, out _))
-                        logger.LogInformation("{Name} dropped, not heard of for {Timeout}", session.Name, _timeout);
+                        logger.LogInformation("{Name} dropped, session {Session}, not heard of for {Timeout}", session.Name, id, _timeout);
         }
         catch (OperationCanceledException)
         {

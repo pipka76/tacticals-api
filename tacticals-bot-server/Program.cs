@@ -21,18 +21,21 @@ var bots = app.MapGroup("/");
 bots.AddEndpointFilter(async (context, next) =>
 {
     var given = SHA256.HashData(Encoding.UTF8.GetBytes(context.HttpContext.Request.Headers.Authorization.ToString()));
-    return CryptographicOperations.FixedTimeEquals(given, expected) ? await next(context) : Results.Unauthorized();
+    if (CryptographicOperations.FixedTimeEquals(given, expected))
+        return await next(context);
+    app.Logger.LogWarning("{Path} from {Address} refused: wrong or no secret", context.HttpContext.Request.Path, context.HttpContext.Connection.RemoteIpAddress);
+    return Results.Unauthorized();
 });
 
 bots.MapPost(BotProtocol.StartPath, (BotStartRequest request, BotSessions sessions) =>
 {
     if (request.Version != BotProtocol.Version)
-        return Results.BadRequest($"protocol {request.Version}, this server speaks {BotProtocol.Version}");
+        return Refuse(request, $"protocol {request.Version}, this server speaks {BotProtocol.Version}");
     var map = request.Map;
     long cells = (long)map.Width * map.Height;
     if (map.Width <= 0 || map.Height <= 0 || map.CellSize <= 0 || cells > 1_000_000
         || map.Heights.Length != cells || map.Passable.Length != cells || map.Forest.Length != cells)
-        return Results.BadRequest("the map's size and its cells don't match");
+        return Refuse(request, "the map's size and its cells don't match");
 
     return Results.Ok(new BotStartReply { Army = sessions.Start(request) });
 });
@@ -48,3 +51,10 @@ bots.MapPost(BotProtocol.EndPath, (BotEndRequest request, BotSessions sessions) 
 });
 
 app.Run();
+return;
+
+IResult Refuse(BotStartRequest request, string reason)
+{
+    app.Logger.LogWarning("{Name} refused, session {Session}: {Reason}", request.Name, request.Session, reason);
+    return Results.BadRequest(reason);
+}
