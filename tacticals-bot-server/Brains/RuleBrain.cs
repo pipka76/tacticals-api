@@ -5,7 +5,7 @@ namespace tacticals_bot_server.Brains;
 /// <summary>
 /// Plays by fixed rules. Soldiers crew the tanks and guns; a squad recruits the villagers, a few
 /// guard the base, everyone else goes for the nearest enemy base and stands on it until it falls.
-/// The guards stand at posts before the flag, with one of two tanks. When enemies get past the attackers (HomeWatch), part of
+/// The guards stand at posts before the flag, with a tank. When enemies get past the attackers (HomeWatch), part of
 /// those turn back at once, a tank first; when the base is attacked, everyone near enough does.
 ///
 /// The attackers go as one group (LeadGroup): in a spread line, a bound at a time, the tanks level
@@ -16,19 +16,41 @@ namespace tacticals_bot_server.Brains;
 /// brought (ArmSoldiers), and numbers alone never decide about a tank (PickTankStance): those with
 /// grenades close in on it, the others stay back, and with nothing to stop it they get out of its reach.
 ///
+/// How it goes about it is drawn at the start (AttackPlan), and the way and the base it goes for with
+/// every attack (PickApproach). The guns stay far behind, shell the base they are about to attack,
+/// and go home when the attack is dead (MoveGun); one short of men is filled up, taken over from the
+/// enemy, or left (CrewVehicles, LeaveGuns).
+///
 /// Nobody fires on a Move order, so everything that may meet an enemy is a Patrol: soldiers and
 /// tanks stop for whoever they meet and go on after. One with a single point ends standing there.
 /// </summary>
 public class RuleBrain : IBotBrain
 {
     private const int CREW = 3;
-    private const int CAMP_SQUAD = 3;
-    private const int GUARDS = 5;
     /// <summary>Of those on foot at the start, at most this share stays as guards.</summary>
     private const float GUARD_SHARE = 0.4f;
     /// <summary>A vehicle is only crewed while this many stay on foot: only they can take a base.</summary>
     private const int MIN_ON_FOOT = 4;
     private const float CREW_REACH = 150f;
+    /// <summary>A gun is worth more than another two rifles.</summary>
+    private const int GUN_MIN_ON_FOOT = 2;
+    /// <summary>To one of our own guns they come from this far.</summary>
+    private const float GUN_CREW_REACH = 300f;
+    /// <summary>Without a full crew a gun does nothing: with nobody coming, whoever is left goes after so long.</summary>
+    private const double SHORT_GUN_SECONDS = 15;
+    /// <summary>The crew can't defend itself at the gun: with an enemy soldier this near it gets off and fights...</summary>
+    private const float GUN_OVERRUN = 45f;
+    /// <summary>...and nobody gets on with one within this.</summary>
+    private const float GUN_CLEAR = 60f;
+    /// <summary>An enemy's gun seen from within this with none of its crew about, for so long, is there to be taken.</summary>
+    private const float GUN_LOOK = 45f;
+    private const double GUN_LOOK_SECONDS = 3;
+    /// <summary>From here they get on; up to here they come ready to fight.</summary>
+    private const float GUN_TAKE_REACH = 10f;
+    /// <summary>Not ours by then: somebody is on it after all.</summary>
+    private const double GUN_TAKE_SECONDS = 150;
+    /// <summary>The crew stands within this of its gun.</summary>
+    private const float CREW_SPOTS = 6f;
 
     /// <summary>Within this of a base's flag they are there (the capture zone is 25 m).</summary>
     private const float AT_BASE = 20f;
@@ -119,7 +141,12 @@ public class RuleBrain : IBotBrain
     private const float TANK_SPACING = 40f;
     private const float TANK_SLACK = 12f;
     private const double TANK_REPEAT = 6;
-    private const float GUN_BEHIND = 90f;
+    /// <summary>It reaches 400 m: from here that is still well past whoever the group can meet.</summary>
+    private const float GUN_BEHIND = 240f;
+    /// <summary>To shell the base the group is about to attack it comes this near.</summary>
+    private const float GUN_TO_BASE = 340f;
+    /// <summary>At home it stands so far behind the flag: what comes at the guards is beyond its least range.</summary>
+    private const float GUN_BEHIND_FLAG = 60f;
     private const float GUN_SLACK = 40f;
     private const float GUN_MIN_RANGE = 30f;
     private const float GUN_MAX_RANGE = 390f;
@@ -127,6 +154,23 @@ public class RuleBrain : IBotBrain
     private const float SHELL_SAFETY = 30f;
     private const double GUN_RELOAD_SECONDS = 16;
     private const float FRESH_SECONDS = 8f;
+    /// <summary>With nobody in sight the guns still shell where one was seen last; a gun hardly ever moves on.</summary>
+    private const float GUESS_SECONDS = 25f;
+    private const float GUESS_GUN_SECONDS = 60f;
+    /// <summary>The shells on a base fall this far around its flag, with none of ours within so much of it.</summary>
+    private const float SHELLED_RADIUS = 25f;
+    private const float SHELLED_SAFETY = SHELLED_RADIUS + SHELL_SAFETY + 10f;
+    /// <summary>The group waits this far from a base being shelled, and no longer than this.</summary>
+    private const float SIEGE_DISTANCE = 160f;
+    private const double SIEGE_SECONDS = 180;
+    /// <summary>How long the attack waits at the camp for the villagers to join.</summary>
+    private const double CAMP_GATHER_SECONDS = 60;
+    /// <summary>A point of the way is passed this near it.</summary>
+    private const float VIA_RADIUS = 60f;
+    private const double ATTACK_OVER_SECONDS = 30;
+    private const float COAST_CHANCE = 0.15f;
+    /// <summary>With two bases to choose from, how often it is the nearer one.</summary>
+    private const float NEAREST_CHANCE = 0.6f;
 
     private const double REPEAT_SECONDS = 8;
     private const double STUCK_SECONDS = 25;
@@ -163,15 +207,33 @@ public class RuleBrain : IBotBrain
     private readonly Dictionary<string, int> _posts = new();
     /// <summary>Those on their posts, or on the last steps to them, looking out.</summary>
     private readonly HashSet<string> _facing = new();
-    /// <summary>With two tanks one stays at home: it sees further than what attacks, and holds the base while its crew lives.</summary>
+    /// <summary>One tank stays at home, the only one too: an enemy one kills guards from beyond their sight. It sees further than what attacks, and holds the base while its crew lives.</summary>
     private string? _homeTank;
     private bool _tankStaysHome = true;
     /// <summary>Since when nobody is out attacking and nobody has come to our base.</summary>
     private double _quietSince;
-    /// <summary>From our flag towards where the nearest enemy base's men come from.</summary>
-    private BotPoint? _front;
     /// <summary>Enemy bases with nothing left to take, by index.</summary>
     private readonly HashSet<int> _deadBases = new();
+
+    private AttackPlan _plan = null!;
+    private bool _holds;
+    /// <summary>Our base was attacked while we were waiting.</summary>
+    private bool _wasAttacked;
+    /// <summary>The base this attack goes for, and what it goes by on the way; both until it is over.</summary>
+    private int? _target;
+    /// <summary>When someone was last out attacking.</summary>
+    private double _attackedAt;
+    private List<BotPoint>? _via;
+    private float[]? _taste;
+    /// <summary>The same for the guns, round the forests.</summary>
+    private float[] _gunTaste = null!;
+    private double _campGatherLeft = CAMP_GATHER_SECONDS;
+    private int _shells;
+    private double? _siegeSince;
+    /// <summary>Enemy guns that look abandoned, and since when.</summary>
+    private readonly Dictionary<string, (BotPoint At, double Since)> _abandoned = new();
+    /// <summary>Our guns with too few on them and nobody coming, and since when.</summary>
+    private readonly Dictionary<string, double> _shortGuns = new();
 
     private RouteFinder _routes = null!;
     private BotPoint? _camp;
@@ -197,17 +259,22 @@ public class RuleBrain : IBotBrain
     public ArmySetup Start(BotStartRequest request)
     {
         _routes = new RouteFinder(request.Map);
+        _gunTaste = _routes.AvoidForest(null);
         _camp = request.Camp;
         _campDone = _camp == null;
+        _plan = AttackPlan.Pick(_random);
+        _holds = _plan.HoldSeconds > 0;
 
         // Each fills the army grid's 30 cells: a soldier or a crate (3 grenades) 1, a tank or a gun 4.
         ArmySetup[] armies =
         [
-            new() { SoldierCount = 16, TankCount = 2, ArtiCount = 1, GrenadeCrateCount = 2 },
+            new() { SoldierCount = 17, TankCount = 2, ArtiCount = 1, GrenadeCrateCount = 1 },
             new() { SoldierCount = 19, TankCount = 1, ArtiCount = 1, GrenadeCrateCount = 3 },
+            new() { SoldierCount = 17, TankCount = 1, ArtiCount = 2, GrenadeCrateCount = 1 },
             new() { SoldierCount = 19, TankCount = 2, GrenadeCrateCount = 3 },
         ];
-        return armies[_random.Next(armies.Length)];
+        // There is no siege without guns.
+        return armies[_random.Next(_plan.Shells > 0 ? armies.Length - 1 : armies.Length)];
     }
 
     public List<BotOrder> Turn(BotTurnRequest turn)
@@ -222,6 +289,7 @@ public class RuleBrain : IBotBrain
         _startedAt ??= turn.Time;
         Remember();
         var onFoot = turn.Units.Where(u => u.Kind == BotUnitKind.Soldier && u.State != BotUnitState.Inside).ToList();
+        LookForGuns();
         CrewVehicles(onFoot);
         var free = onFoot.Where(s => !_crews.ContainsKey(s.Id)).ToList();
         PickSquads(free, home);
@@ -237,7 +305,7 @@ public class RuleBrain : IBotBrain
         bool isArming = attackers.Any(s => _arming.ContainsKey(s.Id)) && turn.Time - _startedAt < ARM_SECONDS;
         attackers.RemoveAll(s => _arming.ContainsKey(s.Id));
         guards.RemoveAll(s => _arming.ContainsKey(s.Id));
-        if (_homeTank == null && tanks.Count > 1)
+        if (_homeTank == null && tanks.Count > 0)
             _homeTank = tanks.MinBy(t => t.Position.DistanceTo(home.Position))!.Id;
         SendBack(attackers, tanks.Where(t => !_tankStaysHome || t.Id != _homeTank).ToList(), home, attacked);
         var recalled = attackers.Where(s => _returning.Contains(s.Id)
@@ -247,16 +315,35 @@ public class RuleBrain : IBotBrain
         var homeTanks = tanks.Where(t => (_tankStaysHome && t.Id == _homeTank) || _returning.Contains(t.Id)
             || (attacked && t.Position.DistanceTo(home.Position) < TANK_RECALL_RADIUS)).ToList();
         tanks = tanks.Except(homeTanks).ToList();
+        if (_holds)
+        {
+            _wasAttacked |= attacked;
+            _holds = turn.Time - _startedAt < _plan.HoldSeconds && (attacked || !_wasAttacked);
+        }
+        if (_holds)
+        {
+            guards.AddRange(attackers);
+            attackers = [];
+            homeTanks.AddRange(tanks);
+            tanks = [];
+        }
         Defend(guards, homeTanks, home);
-        SallyOut(isArming || attackers.Count > 0 || tanks.Count > 0 || attacked || _returning.Count > 0 || !_campDone);
+        SallyOut(_holds || isArming || attackers.Count > 0 || tanks.Count > 0 || attacked || _returning.Count > 0 || !_campDone);
 
         var guns = turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers >= CREW).ToList();
+        if (attackers.Count + tanks.Count > 0)
+            _attackedAt = turn.Time;
+        else if (turn.Time - _attackedAt > ATTACK_OVER_SECONDS)
+            // Over, and not only called home for a moment: the next one goes another way.
+            (_target, _via) = (null, null);
         var target = PickTarget(home, attackers);
+        if (target is { } next && _via == null && attackers.Count + tanks.Count > 0)
+            PickApproach(home.Position, turn.Bases[next].Position);
         _group = null;
         _prey = null;
         if (isArming)
         {
-            FireGuns();
+            FireGuns(null);
             _lastTurn = turn.Time;
             return _orders;
         }
@@ -273,9 +360,12 @@ public class RuleBrain : IBotBrain
         var goal = target is { } t ? turn.Bases[t].Position : home.Position;
         for (int i = 0; i < tanks.Count; i++)
             DriveTank(tanks[i], (i - (tanks.Count - 1) / 2f) * TANK_SPACING, goal, target != null);
-        foreach (var gun in guns)
-            MoveGun(gun);
-        FireGuns();
+        var lead = _group ?? (tanks.Count > 0 ? MiddleOf(tanks.Select(t => t.Position).ToList()) : null);
+        for (int i = 0; i < guns.Count; i++)
+            MoveGun(guns[i], lead, goal, home, (i - (guns.Count - 1) / 2f) * TANK_SPACING);
+        FireGuns(target is { } shelled && lead != null ? turn.Bases[shelled].Position : null);
+        // Last: a gun told to fire or move after it would keep its crew.
+        LeaveGuns(home);
         _lastTurn = turn.Time;
         return _orders;
     }
@@ -310,12 +400,37 @@ public class RuleBrain : IBotBrain
 
     #region Vehicles
 
+    /// <summary>
+    /// Finds enemy guns with nobody on them. The crew works in the open, so one looked at from near
+    /// without a man beside it is empty, or its last man stands hidden behind it.
+    /// </summary>
+    private void LookForGuns()
+    {
+        var guns = _turn.Enemies.Where(e => e.Kind == BotUnitKind.Artillery).ToDictionary(e => e.Id);
+        foreach (var (id, seen) in _abandoned.ToList())
+            if (!guns.TryGetValue(id, out var gun) || gun.Position.DistanceTo(seen.At) > STUCK_DISTANCE || HasCrew(gun))
+                _abandoned.Remove(id);
+        foreach (var gun in guns.Values.Where(g => g.InSight && !HasCrew(g)
+                     && _turn.Units.Any(u => u.Position.DistanceTo(g.Position) < GUN_LOOK)))
+            _abandoned.TryAdd(gun.Id, (gun.Position, _turn.Time));
+    }
+
+    private bool HasCrew(BotEnemy gun) => _turn.Enemies.Any(e => e.Kind == BotUnitKind.Soldier
+        && (e.InSight || e.Age < CONTACT_SECONDS) && e.Position.DistanceTo(gun.Position) < CREW_SPOTS);
+
+    private bool IsEnemyNear(BotPoint at, float radius) =>
+        _turn.Enemies.Any(e => e.Kind == BotUnitKind.Soldier && IsFresh(e) && e.Position.DistanceTo(at) < radius);
+
     private void CrewVehicles(List<BotUnit> onFoot)
     {
-        var vehicles = _turn.Vehicles.Select(v => (v.Id, v.Kind, v.Position, Aboard: 0))
-            .Concat(_turn.Units.Where(u => u.Kind != BotUnitKind.Soldier).Select(u => (u.Id, u.Kind, u.Position, Aboard: u.Passengers)))
+        var vehicles = _turn.Units.Where(u => u.Kind != BotUnitKind.Soldier).Select(u => (u.Id, u.Kind, u.Position, Aboard: u.Passengers, IsOurs: true))
+            .Concat(_turn.Vehicles.Select(v => (v.Id, v.Kind, v.Position, Aboard: 0, IsOurs: true)))
+            .Concat(_abandoned.Where(g => _turn.Time - g.Value.Since is > GUN_LOOK_SECONDS and < GUN_TAKE_SECONDS)
+                .Select(g => (Id: g.Key, Kind: BotUnitKind.Artillery, Position: g.Value.At, Aboard: 0, IsOurs: false)))
             .Where(v => v.Kind is BotUnitKind.Tank or BotUnitKind.Artillery && v.Aboard < CREW)
-            .ToList();
+            // Nobody gets onto a gun under fire: there he can't shoot back.
+            .Where(v => v.Kind == BotUnitKind.Tank || !IsEnemyNear(v.Position, GUN_CLEAR))
+            .DistinctBy(v => v.Id).ToList();
 
         // Off the list: those aboard, dead, or whose vehicle is full or gone.
         foreach (var (soldier, vehicle) in _crews.ToList())
@@ -324,26 +439,74 @@ public class RuleBrain : IBotBrain
 
         foreach (var vehicle in vehicles)
         {
-            int coming = _crews.Values.Count(v => v == vehicle.Id);
-            var nearest = onFoot.Where(s => !_crews.ContainsKey(s.Id) && s.Position.DistanceTo(vehicle.Position) < CREW_REACH)
-                .OrderBy(s => s.Position.DistanceTo(vehicle.Position)).ToList();
-            foreach (var soldier in nearest.Take(CREW - vehicle.Aboard - coming))
+            bool isGun = vehicle.Kind == BotUnitKind.Artillery;
+            int wanted = CREW - vehicle.Aboard - _crews.Values.Count(v => v == vehicle.Id);
+            int spare = onFoot.Count - _crews.Count - (isGun ? GUN_MIN_ON_FOOT : MIN_ON_FOOT);
+            float reach = isGun && vehicle.IsOurs ? GUN_CREW_REACH : CREW_REACH;
+            var nearest = onFoot.Where(s => !_crews.ContainsKey(s.Id) && s.State != BotUnitState.Fighting && s.Position.DistanceTo(vehicle.Position) < reach)
+                .OrderBy(s => s.Position.DistanceTo(vehicle.Position)).Take(Math.Min(wanted, spare)).ToList();
+            // One or two at a gun are no use to anyone.
+            if (isGun && nearest.Count < wanted)
+                continue;
+            foreach (var soldier in nearest)
             {
-                if (onFoot.Count - _crews.Count <= MIN_ON_FOOT)
-                    break;
                 _crews[soldier.Id] = vehicle.Id;
                 _campSquad.Remove(soldier.Id);
                 _guards.Remove(soldier.Id);
+                _arming.Remove(soldier.Id);
             }
         }
 
         foreach (var crew in _crews.GroupBy(c => c.Value))
         {
-            var told = crew.Select(c => onFoot.First(s => s.Id == c.Key))
-                .Where(s => s.State != BotUnitState.Boarding && IsNews(s, $"board {crew.Key}")).Select(s => s.Id).ToList();
+            var men = crew.Select(c => onFoot.First(s => s.Id == c.Key)).ToList();
+            var vehicle = vehicles.First(v => v.Id == crew.Key);
+            if (!vehicle.IsOurs)
+            {
+                // Ready to fight until they are there: on a Board order they wouldn't.
+                foreach (var man in men.Where(m => m.Position.DistanceTo(vehicle.Position) > GUN_TAKE_REACH))
+                    StandAt(man, vehicle.Position, $"take {vehicle.Id}", GUN_TAKE_REACH);
+                men.RemoveAll(m => m.Position.DistanceTo(vehicle.Position) > GUN_TAKE_REACH || m.State == BotUnitState.Fighting);
+            }
+            var told = men.Where(s => s.State != BotUnitState.Boarding && IsNews(s, $"board {crew.Key}")).Select(s => s.Id).ToList();
             if (told.Count > 0)
                 _orders.Add(new BotOrder { Kind = BotOrderKind.Board, Units = told, Target = crew.Key });
         }
+    }
+
+    /// <summary>
+    /// Gets crews off guns where they are only waiting to die: with an enemy right there, or with too
+    /// few left and nobody coming. They get back on once it is clear and there are enough of them.
+    /// </summary>
+    private void LeaveGuns(BotBase home)
+    {
+        var guns = _turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers > 0).ToList();
+        foreach (var id in _shortGuns.Keys.Where(id => guns.All(g => g.Id != id)).ToList())
+            _shortGuns.Remove(id);
+        foreach (var gun in guns)
+        {
+            bool isShort = gun.Passengers < CREW && !IsWaitingForCrew(gun);
+            if (!isShort)
+                _shortGuns.Remove(gun.Id);
+            else
+                _shortGuns.TryAdd(gun.Id, _turn.Time);
+            var enemy = _turn.Enemies.Where(e => e.Kind == BotUnitKind.Soldier && IsFresh(e)).MinBy(e => e.Position.DistanceTo(gun.Position));
+            bool isOverrun = enemy != null && enemy.Position.DistanceTo(gun.Position) < GUN_OVERRUN;
+            if ((isOverrun || (isShort && _turn.Time - _shortGuns[gun.Id] > SHORT_GUN_SECONDS)) && IsNews(gun, $"leave {(int)(_turn.Time / REPEAT_SECONDS)}"))
+                GetOff(gun, isOverrun ? enemy!.Position : home.Position);
+        }
+    }
+
+    private void GetOff(BotUnit gun, BotPoint towards)
+    {
+        // They only get off once it stands, so it stops here first.
+        if (gun.State == BotUnitState.Moving)
+            _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = [gun.Position] });
+        _orders.Add(new BotOrder { Kind = BotOrderKind.Exit, Units = [gun.Id], Points = [towards] });
+        // With no attack to join they go home.
+        if (_group == null)
+            foreach (var man in _turn.Units.Where(u => u.Carrier == gun.Id))
+                _guards.Add(man.Id);
     }
 
     private bool IsWaitingForCrew(BotUnit vehicle) => _crews.ContainsValue(vehicle.Id);
@@ -362,7 +525,7 @@ public class RuleBrain : IBotBrain
                     _orders.Add(new BotOrder { Kind = BotOrderKind.Exit, Units = [tank.Id], Points = [goal] });
             }
             else if (tank.Position.DistanceTo(goal) > AT_BASE)
-                PatrolTo(tank, goal, $"alone {(int)(_turn.Time / 30)}");
+                PatrolTo(tank, attacking ? NextOnWay(tank.Position, goal) : goal, $"alone {(int)(_turn.Time / 30)}");
             return;
         }
 
@@ -391,38 +554,104 @@ public class RuleBrain : IBotBrain
             PatrolTo(tank, station, $"level {_line?.Number} {(int)(_turn.Time / TANK_REPEAT)}");
     }
 
-    /// <summary>Behind the group and never past it; with nobody attacking the gun stays where it is.</summary>
-    private void MoveGun(BotUnit gun)
+    /// <summary>
+    /// Far behind whoever attacks, but near enough to shell what they meet and the base they are going
+    /// for. With no attack left it goes home, where the guards see for it and it is safe behind them.
+    /// </summary>
+    private void MoveGun(BotUnit gun, BotPoint? lead, BotPoint goal, BotBase home, float across)
     {
-        if (_group is not { } group || gun.State == BotUnitState.Fighting || gun.Position.DistanceTo(group) < GUN_BEHIND + GUN_SLACK)
+        if (gun.State == BotUnitState.Fighting || IsEnemyNear(gun.Position, GUN_OVERRUN))
             return;
-        // It can't fire on the move, and from here it reaches them.
-        if (_turn.Enemies.Any(e => IsFresh(e) && InGunRange(gun, e.Position)))
+        // It can't fire on the move, and from here it reaches them, unless trees are in the way.
+        var inRange = _turn.Enemies.Where(e => IsFresh(e) && InGunRange(gun, e.Position)).ToList();
+        if (inRange.Any(e => _routes.CanShell(gun.Position, e.Position)))
             return;
+        if (inRange.MinBy(e => e.Position.DistanceTo(gun.Position)) is { } hidden)
+        {
+            LeaveTrees(gun, hidden.Position);
+            return;
+        }
 
-        var way = Shorten(_routes.Find(gun.Position, group), gun.Position, GUN_BEHIND);
-        if (way.Count > 0 && IsNews(gun, $"behind {(int)(group.X / GUN_SLACK)} {(int)(group.Y / GUN_SLACK)}"))
+        if (lead is not { } group)
+        {
+            var back = Towards(_routes.Middle, home.Position);
+            var spot = _routes.ClearingNear(new BotPoint(home.Position.X + back.X * GUN_BEHIND_FLAG - back.Y * across, home.Position.Y + back.Y * GUN_BEHIND_FLAG + back.X * across), _routes.Middle);
+            if (gun.Position.DistanceTo(spot) > TANK_SLACK && IsNews(gun, "home"))
+                _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = _routes.Find(gun.Position, spot, _gunTaste) });
+            return;
+        }
+
+        // Once the group is at the base's door, the base is what counts.
+        float toGoal = group.DistanceTo(goal);
+        bool isAtDoor = toGoal < SIEGE_DISTANCE + BOUND / 2;
+        if (isAtDoor ? gun.Position.DistanceTo(goal) < GUN_TO_BASE + TANK_SLACK : gun.Position.DistanceTo(group) < GUN_BEHIND + GUN_SLACK)
+        {
+            if (gun.State != BotUnitState.Moving)
+                LeaveTrees(gun, goal, isAtDoor ? GUN_TO_BASE + TANK_SLACK : float.PositiveInfinity);
+            return;
+        }
+        var way = Shorten(_routes.Find(gun.Position, isAtDoor ? goal : group, _gunTaste), gun.Position, isAtDoor ? GUN_TO_BASE : GUN_BEHIND);
+        if (way.Count == 0)
+            return;
+        // It may have to stop and fire there: not among trees.
+        var stop = _routes.ClearingNear(way[^1], goal, isAtDoor ? GUN_TO_BASE + TANK_SLACK : float.PositiveInfinity);
+        if (stop != way[^1])
+            way = _routes.Find(gun.Position, stop, _gunTaste);
+        if (gun.Position.DistanceTo(stop) > STUCK_DISTANCE && IsNews(gun, isAtDoor ? "shell the base" : $"behind {(int)(group.X / GUN_SLACK)} {(int)(group.Y / GUN_SLACK)}"))
             _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = way });
+    }
+
+    /// <summary>Takes a gun that has trees in its way to the nearest place where it has none.</summary>
+    private void LeaveTrees(BotUnit gun, BotPoint target, float range = float.PositiveInfinity)
+    {
+        if (_routes.CanShell(gun.Position, target))
+            return;
+        var spot = _routes.ClearingNear(gun.Position, target, range);
+        if (gun.Position.DistanceTo(spot) > STUCK_DISTANCE && IsNews(gun, "out of the trees"))
+            _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = _routes.Find(gun.Position, spot, _gunTaste) });
     }
 
     private static bool IsFresh(BotEnemy enemy) => enemy.InSight || enemy.Age < FRESH_SECONDS;
 
+    /// <summary>In range, and no trees in the way.</summary>
+    private bool CanHit(BotUnit gun, BotPoint at) => InGunRange(gun, at) && _routes.CanShell(gun.Position, at);
+
     private static bool InGunRange(BotUnit gun, BotPoint at) =>
         gun.Position.DistanceTo(at) is >= GUN_MIN_RANGE and <= GUN_MAX_RANGE;
 
-    /// <summary>The Fire order is the whole team's: every gun in reach shells the one spot.</summary>
-    private void FireGuns()
+    /// <summary>
+    /// The Fire order is the whole team's: every gun in reach shells the one spot. Best at someone in
+    /// sight, else where one was seen last, else at the base about to be attacked.
+    /// </summary>
+    private void FireGuns(BotPoint? enemyBase)
     {
         if (_turn.Time - _firedAt < GUN_RELOAD_SECONDS)
             return;
         var guns = _turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers >= CREW).ToList();
-        var known = _turn.Enemies.Where(IsFresh).ToList();
+        // Not at a gun our men are about to take.
+        var known = _turn.Enemies.Where(e => (IsFresh(e) || e.Age < (e.Kind == BotUnitKind.Artillery ? GUESS_GUN_SECONDS : GUESS_SECONDS))
+            && !_crews.ContainsValue(e.Id)).ToList();
         var best = known
-            .Where(e => guns.Any(g => InGunRange(g, e.Position)) && _turn.Units.All(u => u.Position.DistanceTo(e.Position) > SHELL_SAFETY))
-            .OrderByDescending(e => (e.Kind == BotUnitKind.Soldier ? 1 : 4) + known.Count(o => o.Position.DistanceTo(e.Position) < 10f))
+            .Where(e => guns.Any(g => CanHit(g, e.Position)) && _turn.Units.All(u => u.Position.DistanceTo(e.Position) > SHELL_SAFETY))
+            .OrderByDescending(IsFresh)
+            .ThenByDescending(e => (e.Kind == BotUnitKind.Soldier ? 1 : 4) + known.Count(o => o.Position.DistanceTo(e.Position) < 10f))
             .FirstOrDefault();
         if (best == null)
+        {
+            // It stops a gun on the move, so only once those that reach it are where they belong.
+            if (enemyBase is not { } flag || _line?.Stance is Stance.Hold or Stance.Press or Stance.FallBack
+                || _turn.Units.Any(u => u.Position.DistanceTo(flag) < SHELLED_SAFETY))
+                return;
+            var ready = guns.Where(g => CanHit(g, flag) && g.Position.DistanceTo(flag) + SHELLED_RADIUS < GUN_MAX_RANGE).ToList();
+            if (ready.Count == 0 || ready.Any(g => g.State != BotUnitState.Idle))
+                return;
+            double angle = _random.NextDouble() * Math.Tau;
+            float off = SHELLED_RADIUS * MathF.Sqrt(_random.NextSingle());
+            _firedAt = _turn.Time;
+            _shells += ready.Count;
+            _orders.Add(new BotOrder { Kind = BotOrderKind.Fire, Points = [_routes.OpenNear(new BotPoint(flag.X + off * (float)Math.Cos(angle), flag.Y + off * (float)Math.Sin(angle)))] });
             return;
+        }
 
         _firedAt = _turn.Time;
         _orders.Add(new BotOrder { Kind = BotOrderKind.Fire, Points = [_routes.OpenNear(best.Position)] });
@@ -431,6 +660,50 @@ public class RuleBrain : IBotBrain
     #endregion
 
     #region The group
+
+    /// <summary>Which way this attack goes: by the camp or by some spot off the straight line, and with a taste of its own in between.</summary>
+    private void PickApproach(BotPoint from, BotPoint goal)
+    {
+        bool likesCoast = _random.NextSingle() < COAST_CHANCE;
+        _taste = _routes.PickTaste(_random, likesCoast);
+        _gunTaste = _routes.AvoidForest(_taste);
+        _shells = 0;
+        _siegeSince = null;
+        _gatherLeft = GATHER_SECONDS;
+        if (_plan.ViaCamp && !_campDone)
+        {
+            _via = [_camp!.Value];
+            return;
+        }
+        float side = (_random.NextSingle() * 2 - 1) * _plan.Detour;
+        var spot = new BotPoint((from.X + goal.X) / 2 - side * (goal.Y - from.Y), (from.Y + goal.Y) / 2 + side * (goal.X - from.X));
+        _via = [likesCoast ? _routes.OpenNear(spot) : _routes.Inland(spot)];
+    }
+
+    /// <summary>Where someone attacking goes next: what is still ahead of the points to go by, or the goal.</summary>
+    private BotPoint NextOnWay(BotPoint at, BotPoint goal)
+    {
+        while (_via is [var via, ..] && (at.DistanceTo(via) < VIA_RADIUS || at.DistanceTo(goal) < via.DistanceTo(goal)))
+            _via.RemoveAt(0);
+        return _via is [var next, ..] ? next : goal;
+    }
+
+    private List<BotPoint> Way(BotPoint from, BotPoint to) => _routes.Find(from, to, _taste);
+
+    /// <summary>Whether the group has something to wait for where it is: the recruits, or the guns.</summary>
+    private bool WaitsOnWay(BotPoint middle, List<BotUnit> guns, BotPoint goal)
+    {
+        double passed = _turn.Time - _lastTurn;
+        if (_plan.ViaCamp && !_campDone && _campGatherLeft > 0 && middle.DistanceTo(_camp!.Value) < VIA_RADIUS)
+        {
+            _campGatherLeft -= passed;
+            return true;
+        }
+        if (_shells >= _plan.Shells || guns.Count == 0 || middle.DistanceTo(goal) > SIEGE_DISTANCE)
+            return false;
+        _siegeSince ??= _turn.Time;
+        return _turn.Time - _siegeSince < SIEGE_SECONDS;
+    }
 
     private void LeadGroup(List<BotUnit> attackers, List<BotUnit> tanks, List<BotUnit> guns, BotBase home, BotPoint goal, int index)
     {
@@ -458,7 +731,7 @@ public class RuleBrain : IBotBrain
         }
 
         var enemyTanks = enemies.Where(e => e.Kind == BotUnitKind.Tank).ToList();
-        var stance = PickStance(men, behind, tanks, enemies, enemyTanks, middle);
+        var stance = enemies.Count == 0 && WaitsOnWay(middle, guns, goal) ? Stance.Gather : PickStance(men, behind, tanks, enemies, enemyTanks, middle);
         if (enemyTanks.Count > 0 && stance != Stance.FallBack)
             _prey = enemyTanks.MinBy(e => e.Position.DistanceTo(middle))!.Position;
         if (_line == null || NeedsNewLine(_line, stance, middle))
@@ -484,7 +757,7 @@ public class RuleBrain : IBotBrain
             {
                 Kind = _line.Stance == Stance.FallBack ? BotOrderKind.Move : BotOrderKind.Patrol,
                 Units = [soldier.Id],
-                Points = _line.Stance is Stance.March or Stance.FallBack ? _routes.Find(soldier.Position, place) : [place],
+                Points = _line.Stance is Stance.March or Stance.FallBack ? Way(soldier.Position, place) : [place],
             });
         }
     }
@@ -583,7 +856,7 @@ public class RuleBrain : IBotBrain
         switch (stance)
         {
             case Stance.March:
-                to = Along(_routes.Find(middle, goal), middle, BOUND);
+                to = Along(Way(middle, NextOnWay(middle, goal)), middle, BOUND);
                 facing = Towards(middle, to);
                 break;
             case Stance.Hold or Stance.Press or Stance.FallBack:
@@ -670,10 +943,10 @@ public class RuleBrain : IBotBrain
             _squadsPicked = true;
             // In a battle picked up half way there may be nobody at home any more.
             if (!_campDone)
-                foreach (var soldier in free.OrderBy(s => s.Position.DistanceTo(_camp!.Value)).Take(Math.Min(CAMP_SQUAD, free.Count / 3)))
+                foreach (var soldier in free.OrderBy(s => s.Position.DistanceTo(_camp!.Value)).Take(Math.Min(_plan.CampSquad, free.Count / 3)))
                     _campSquad.Add(soldier.Id);
             foreach (var soldier in free.Where(s => !_campSquad.Contains(s.Id)).OrderBy(s => s.Position.DistanceTo(home.Position))
-                         .Take(Math.Min(GUARDS, (int)Math.Ceiling(free.Count * GUARD_SHARE))))
+                         .Take(Math.Min(_plan.Guards, (int)Math.Ceiling(free.Count * GUARD_SHARE))))
                 _guards.Add(soldier.Id);
         }
     }
@@ -723,6 +996,10 @@ public class RuleBrain : IBotBrain
             return;
         _quietSince = _turn.Time;
         _tankStaysHome = false;
+        // Down to the guns' crews: they are all that is left to go.
+        if (_guards.Count == 0)
+            foreach (var gun in _turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers > 0))
+                _orders.Add(new BotOrder { Kind = BotOrderKind.Exit, Units = [gun.Id], Points = [_routes.Middle] });
         foreach (var id in _guards.Take(Math.Max(1, _guards.Count - 1)).ToList())
             _guards.Remove(id);
     }
@@ -805,13 +1082,8 @@ public class RuleBrain : IBotBrain
     /// <summary>Everyone at home, or on the way there, to a post of his own; the tanks in the middle.</summary>
     private void Defend(List<BotUnit> men, List<BotUnit> tanks, BotBase home)
     {
-        if (_front == null)
-        {
-            var enemy = _turn.Bases.Where(b => !b.IsMine).MinBy(b => b.Position.DistanceTo(home.Position));
-            _front = enemy == null ? new BotPoint(1f, 0f)
-                : Towards(home.Position, Along(_routes.Find(home.Position, enemy.Position), home.Position, 60f));
-        }
-        var front = _front.Value;
+        // The bases are in the corners: whichever way they come, it is from about there.
+        var front = Towards(home.Position, _routes.Middle);
 
         foreach (var id in _posts.Keys.Where(id => men.All(m => m.Id != id)).ToList())
         {
@@ -831,7 +1103,8 @@ public class RuleBrain : IBotBrain
             double angle = Math.Atan2(front.Y, front.X) + (POST_ANGLES[post % POST_ANGLES.Length] + 25f * round) * Math.PI / 180;
             float radius = round == 0 ? POST_RADIUS : INNER_POST_RADIUS;
             var spot = new BotPoint(home.Position.X + radius * (float)Math.Cos(angle), home.Position.Y + radius * (float)Math.Sin(angle));
-            var behind = new BotPoint(spot.X - front.X * POST_RUN_UP, spot.Y - front.Y * POST_RUN_UP);
+            // Each looks out his own way: all facing one, whoever comes from the side kills them unseen.
+            var behind = new BotPoint(spot.X - POST_RUN_UP * (float)Math.Cos(angle), spot.Y - POST_RUN_UP * (float)Math.Sin(angle));
             if (man.State == BotUnitState.Fighting || man.Position.DistanceTo(spot) > 2 * POST_RUN_UP)
                 // Turned to whoever he fought.
                 _facing.Remove(man.Id);
@@ -862,22 +1135,27 @@ public class RuleBrain : IBotBrain
 
     private bool IsAttacked(BotBase home) =>
         home.CaptureProgress > 0f
+        // Whoever killed him may not have been seen.
+        || _losses.Any(l => l.At.DistanceTo(home.Position) < 2 * ON_BASE)
         || _turn.Enemies.Any(e => IsFresh(e) && e.Position.DistanceTo(home.Position) < ALARM_RADIUS);
 
-    /// <summary>The nearest enemy base that can still be taken.</summary>
+    /// <summary>An enemy base that can still be taken, mostly the nearest; the same one until it is or the attack is over.</summary>
     private int? PickTarget(BotBase home, List<BotUnit> attackers)
     {
-        int? best = null;
-        for (int i = 0; i < _turn.Bases.Count; i++)
+        var open = Enumerable.Range(0, _turn.Bases.Count)
+            .Where(i => _turn.Bases[i] is { IsMine: false, HasFallen: false } && !_deadBases.Contains(i))
+            .OrderBy(i => _turn.Bases[i].Position.DistanceTo(home.Position)).ToList();
+        if (_target is not { } index || !open.Contains(index))
         {
-            var b = _turn.Bases[i];
-            if (b.IsMine || b.HasFallen || _deadBases.Contains(i))
-                continue;
-            if (best == null || b.Position.DistanceTo(home.Position) < _turn.Bases[best.Value].Position.DistanceTo(home.Position))
-                best = i;
+            _via = null;
+            if (open.Count == 0)
+            {
+                _target = null;
+                return null;
+            }
+            index = open[open.Count > 1 && _random.NextSingle() > NEAREST_CHANCE ? 1 : 0];
+            _target = index;
         }
-        if (best is not { } index)
-            return null;
 
         var target = _turn.Bases[index];
         bool idle = target.CaptureProgress <= 0f && attackers.Any(s => s.Position.DistanceTo(target.Position) < AT_BASE);
