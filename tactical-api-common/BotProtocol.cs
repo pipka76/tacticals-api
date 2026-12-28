@@ -12,7 +12,7 @@ namespace tacticals_api_server.Domain.Bots;
 public static class BotProtocol
 {
     /// <summary>Raise it with any change an older peer would misread; bot/start refuses another one.</summary>
-    public const int Version = 1;
+    public const int Version = 2;
 
     // Environment variables the API sets on the game server process.
     public const string UrlEnv = "TACTICALS_BOT_URL";
@@ -92,6 +92,17 @@ public class BotUnit
     public string? Carrier { get; set; }
     /// <summary>How many are aboard.</summary>
     public int Passengers { get; set; }
+    /// <summary>A soldier carrying a grenade: the one thing on foot that hurts a tank.</summary>
+    public bool HasGrenade { get; set; }
+}
+
+/// <summary>A crate of grenades the team knows of, lying about for anyone to take from.</summary>
+public class BotGrenadeCrate
+{
+    public string Id { get; set; } = string.Empty;
+    public BotPoint Position { get; set; }
+    /// <summary>Grenades left in it.</summary>
+    public int Charges { get; set; }
 }
 
 /// <summary>The team's own vehicle standing empty, where the team believes it is.</summary>
@@ -139,6 +150,7 @@ public class BotTurnRequest
     public List<BotVehicle> Vehicles { get; set; } = [];
     public List<BotEnemy> Enemies { get; set; } = [];
     public List<BotVillager> Villagers { get; set; } = [];
+    public List<BotGrenadeCrate> GrenadeCrates { get; set; } = [];
     public List<BotBase> Bases { get; set; } = [];
 }
 
@@ -157,6 +169,8 @@ public enum BotOrderKind
     Fire,
     /// <summary>Soldiers stop and watch towards the first of Points through binoculars, holding fire.</summary>
     Spot,
+    /// <summary>Soldiers without a grenade each take one from the crate Target. Points is ignored.</summary>
+    Arm,
 }
 
 public class BotOrder
