@@ -22,6 +22,8 @@ public record Peer
     public bool IsReady { set; get; }
     // Played by the Bot server: no profile behind the id, always ready.
     public bool IsBot { set; get; }
+    // Only watches the bots fight: takes no player's place, always ready.
+    public bool IsSpectator { set; get; }
 }
 
 /// <summary>
@@ -30,5 +32,5 @@ public record Peer
 /// </summary>
 public record BattleEndpoint(Guid Id, string Host, int Port, string Ticket);
 
-/// <summary>Who a redeemed ticket belongs to.</summary>
-public record TicketIdentity(Guid ProfileId, string Name);
+/// <summary>Who a redeemed ticket belongs to, and whether they came only to watch.</summary>
+public record TicketIdentity(Guid ProfileId, string Name, bool IsSpectator = false);

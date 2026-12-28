@@ -21,6 +21,7 @@ public class BattleRegistry
 	public const int MAX_PLAYERS = 4;
 	/// <summary>The game has three teams: a fourth player shares one, which a bot can't.</summary>
 	public const int MAX_PLAYERS_WITH_BOTS = 3;
+	public const int MAX_SPECTATORS = 4;
 
 	/// <summary>Creates a battle owned by (and already joined by) the caller; null if the name is taken.</summary>
 	public static Battle RegisterNewBattle(string name, string mapName, Guid ownerId, string ownerName)
@@ -57,10 +58,15 @@ public class BattleRegistry
 			if (battle.Peers.Any(p => p.Id == profileId))
 				return BattleResult.Ok;
 
-			if (battle.IsRunning || battle.Peers.Count >= MaxPlayers(battle))
+			if (battle.IsRunning)
 				return BattleResult.Conflict;
 
-			battle.Peers.Add(new Peer() { Id = profileId, Name = name, IsReady = false });
+			// A spectator sees every team's side, so nobody plays in a battle that is watched.
+			bool watched = IsWatched(battle);
+			if (watched ? battle.Peers.Count(p => p.IsSpectator) >= MAX_SPECTATORS : battle.Peers.Count >= MaxPlayers(battle))
+				return BattleResult.Conflict;
+
+			battle.Peers.Add(new Peer() { Id = profileId, Name = name, IsReady = watched, IsSpectator = watched });
 			return BattleResult.Ok;
 		}
 	}
@@ -89,6 +95,39 @@ public class BattleRegistry
 
 	private static int MaxPlayers(Battle battle) => battle.Peers.Any(p => p.IsBot) ? MAX_PLAYERS_WITH_BOTS : MAX_PLAYERS;
 
+	/// <summary>Only bots play in it; its people watch.</summary>
+	private static bool IsWatched(Battle battle) => battle.Peers.Any(p => p.IsSpectator);
+
+	private static int FighterCount(Battle battle) => battle.Peers.Count(p => !p.IsSpectator);
+
+	/// <summary>
+	/// Owner only, before the start: watches the bots fight instead of playing, or plays after all.
+	/// Conflict while another person is in the battle, or when bots have taken every player's place.
+	/// </summary>
+	public static BattleResult SetSpectating(Guid id, Guid callerId, bool spectate)
+	{
+		if (!_battles.TryGetValue(id, out Battle battle))
+			return BattleResult.NotFound;
+
+		lock (battle)
+		{
+			if (battle.Owner != callerId)
+				return BattleResult.Forbidden;
+
+			var owner = battle.Peers.First(p => p.Id == callerId);
+			if (owner.IsSpectator == spectate)
+				return BattleResult.Ok;
+
+			if (battle.IsRunning || battle.Peers.Any(p => !p.IsBot && p != owner)
+				|| !spectate && FighterCount(battle) >= MAX_PLAYERS_WITH_BOTS)
+				return BattleResult.Conflict;
+
+			owner.IsSpectator = spectate;
+			owner.IsReady = spectate;
+			return BattleResult.Ok;
+		}
+	}
+
 	/// <summary>Owner only, before the start: a bot takes a player's place. It is ready from the beginning.</summary>
 	public static BattleResult AddBot(Guid id, Guid callerId)
 	{
@@ -100,7 +139,7 @@ public class BattleRegistry
 			if (battle.Owner != callerId)
 				return BattleResult.Forbidden;
 
-			if (battle.IsRunning || battle.Peers.Count >= MAX_PLAYERS_WITH_BOTS)
+			if (battle.IsRunning || FighterCount(battle) >= MAX_PLAYERS_WITH_BOTS)
 				return BattleResult.Conflict;
 
 			int number = 1;
@@ -140,7 +179,7 @@ public class BattleRegistry
 			if (peer == null)
 				return BattleResult.Forbidden;
 
-			peer.IsReady = isReady;
+			peer.IsReady = isReady || peer.IsSpectator;
 			return BattleResult.Ok;
 		}
 	}
@@ -156,6 +195,17 @@ public class BattleRegistry
 		}
 	}
 
+	public static bool IsSpectator(Guid id, Guid profileId)
+	{
+		if (!_battles.TryGetValue(id, out Battle battle))
+			return false;
+
+		lock (battle)
+		{
+			return battle.Peers.Any(p => p.Id == profileId && p.IsSpectator);
+		}
+	}
+
 	public static IList<Battle> GetRegisteredBattles(bool? running = null)
 	{
 		if (running.HasValue)
@@ -164,7 +214,7 @@ public class BattleRegistry
 		return _battles.Values.ToList();
 	}
 
-	/// <summary>Owner only, and every joined player (owner included) must be ready. Ok again once running.</summary>
+	/// <summary>Owner only, and every joined player (owner included) must be ready. A watched one needs two bots. Ok again once running.</summary>
 	public static BattleResult CanStartBattle(Guid battleId, Guid profileId)
 	{
 		if (!_battles.TryGetValue(battleId, out Battle battle))
@@ -175,7 +225,7 @@ public class BattleRegistry
 			if (battle.Owner != profileId)
 				return BattleResult.Forbidden;
 
-			if (!battle.IsRunning && !battle.Peers.All(p => p.IsReady))
+			if (!battle.IsRunning && (!battle.Peers.All(p => p.IsReady) || IsWatched(battle) && FighterCount(battle) < 2))
 				return BattleResult.Conflict;
 
 			return BattleResult.Ok;

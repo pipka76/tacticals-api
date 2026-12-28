@@ -119,7 +119,7 @@ public class GameServerManager : IHostedService
     /// One-time ticket a player presents to the game server when connecting; null if the battle
     /// has no running server.
     /// </summary>
-    public string? IssueTicket(Guid battleId, Guid profileId, string name)
+    public string? IssueTicket(Guid battleId, Guid profileId, string name, bool isSpectator)
     {
         var ticket = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
             .Replace('+', '-').Replace('/', '_').TrimEnd('=');
@@ -134,7 +134,7 @@ public class GameServerManager : IHostedService
             foreach (var stale in instance.Tickets.Where(t => t.Value.ExpiresUtc < DateTime.UtcNow).Select(t => t.Key).ToList())
                 instance.Tickets.Remove(stale);
 
-            instance.Tickets[ticket] = (new TicketIdentity(profileId, name), expires);
+            instance.Tickets[ticket] = (new TicketIdentity(profileId, name, isSpectator), expires);
         }
 
         return ticket;

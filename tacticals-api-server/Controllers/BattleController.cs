@@ -126,6 +126,23 @@ public class BattleController : Controller
     }
 
     /// <summary>
+    /// Owner only, before the start: watch the bots fight instead of playing, or play after all. 409
+    /// while someone else is in the battle, or when there is no free place to play.
+    /// </summary>
+    [HttpPut]
+    [Route("battle/spectate")]
+    public IActionResult Spectate(Guid id, bool spectate)
+    {
+        var profileId = AuthTokens.GetProfileId(Request);
+        if (profileId == null)
+            return Unauthorized();
+
+        _logger.LogDebug($"Spectate: {id} {profileId} {spectate}");
+
+        return ToResponse(BattleRegistry.SetSpectating(id, profileId.Value, spectate));
+    }
+
+    /// <summary>
     /// Owner only, once every player is ready. Launches the battle's dedicated game server and
     /// returns the endpoint plus the owner's join ticket. Calling it again for a running battle
     /// returns the same endpoint with a fresh ticket.
@@ -155,7 +172,8 @@ public class BattleController : Controller
             return NotFound();
         }
 
-        var ticket = _gameServers.IssueTicket(id, caller.Value.Id, caller.Value.Name);
+        var ticket = _gameServers.IssueTicket(id, caller.Value.Id, caller.Value.Name,
+            BattleRegistry.IsSpectator(id, caller.Value.Id));
         if (ticket == null)
             return StatusCode((int)HttpStatusCode.ServiceUnavailable);
 
@@ -184,7 +202,8 @@ public class BattleController : Controller
         if (!b.IsRunning)
             return Conflict();
 
-        var ticket = _gameServers.IssueTicket(id, caller.Value.Id, caller.Value.Name);
+        var ticket = _gameServers.IssueTicket(id, caller.Value.Id, caller.Value.Name,
+            BattleRegistry.IsSpectator(id, caller.Value.Id));
         if (ticket == null)
             return Conflict();
 
