@@ -1,0 +1,123 @@
+name: Deploy API
+
+# Builds tacticals-api-server and deploys it on the machine the self-hosted runner runs on,
+# where it is a systemd service.
+#
+# The repo is public: never add a pull_request trigger here, it would let anyone run code on the runner.
+#
+# The host needs:
+#   - rsync, curl, the ASP.NET Core 8 runtime
+#   - DEPLOY_DIR, writable by the runner's user, and a systemd unit SERVICE with it as its WorkingDirectory
+#   - passwordless sudo for the runner's user for: systemctl stop/start SERVICE, journalctl -u SERVICE *
+# Secrets such as BotServer__Secret belong in the unit's environment, not here.
+#
+# Restarting the API kills the battles running at that moment (GameServerManager.StopAsync).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tacticals-api-server/**'
+      - 'tactical-api-common/**'
+      - '.github/workflows/deploy-api.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+env:
+  # Override in the repo's Settings > Secrets and variables > Actions > Variables.
+  DEPLOY_DIR: ${{ vars.API_DEPLOY_DIR || '/opt/tacticals-api' }}
+  SERVICE: ${{ vars.API_SERVICE || 'tacticals-api' }}
+  HEALTH_URL: ${{ vars.API_HEALTH_URL || 'http://127.0.0.1:6000/swagger/v1/swagger.json' }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_NOLOGO: 'true'
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+        env:
+          # The default, /usr/share/dotnet, isn't writable by the runner's user.
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
+
+      - name: Publish
+        run: |
+          rm -rf publish
+          dotnet publish tacticals-api-server/tacticals-api-server.csproj \
+            -c Release -r linux-x64 --self-contained false -o publish
+          # The live database and settings are the host's own.
+          rm -f publish/tacticals.db* publish/appsettings.Development.json
+
+      - name: Check the target
+        run: |
+          # rsync --delete runs on it: only an empty directory or an earlier deployment will do.
+          if [[ ! -d "$DEPLOY_DIR" || ! -w "$DEPLOY_DIR" ]]; then
+            echo "::error::$DEPLOY_DIR doesn't exist or isn't writable by $(whoami)"
+            exit 1
+          fi
+          if [[ -n "$(ls -A "$DEPLOY_DIR")" && ! -f "$DEPLOY_DIR/tacticals-api-server.dll" ]]; then
+            echo "::error::$DEPLOY_DIR isn't empty and holds no tacticals-api-server.dll"
+            exit 1
+          fi
+
+      - name: Stop the service
+        id: stop
+        run: sudo -n systemctl stop "$SERVICE"
+
+      - name: Back up the database
+        run: |
+          # The API migrates it on start. The last 10 backups are kept.
+          cd "$DEPLOY_DIR"
+          if [[ -f tacticals.db ]]; then
+            dir="backups/$(date -u +%Y%m%dT%H%M%SZ)"
+            mkdir -p "$dir"
+            cp tacticals.db* "$dir/"
+            ls -1d backups/*/ | sort | head -n -10 | xargs -r rm -rf --
+          fi
+
+      - name: Copy the files
+        run: |
+          # Excluded files survive --delete: the database, its backups, the Godot game server
+          # (GameServers:WorkingDirectory) and the host's own settings.
+          rsync -rl --executability --checksum --delete \
+            --exclude='/tacticals.db*' \
+            --exclude='/backups/' \
+            --exclude='/server/' \
+            --exclude='/appsettings.Production.json' \
+            publish/ "$DEPLOY_DIR/"
+
+      - name: Start the service
+        # Also when a step above failed, so that a failed deployment doesn't leave the API down.
+        if: always() && steps.stop.outcome == 'success'
+        run: sudo -n systemctl start "$SERVICE"
+
+      - name: Check that it answers
+        run: |
+          for _ in {1..30}; do
+            if curl -fsS --max-time 5 -o /dev/null "$HEALTH_URL"; then
+              echo "The API is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::$HEALTH_URL doesn't answer"
+          exit 1
+
+      - name: Service log
+        if: failure() && steps.stop.outcome == 'success'
+        run: sudo -n journalctl -u "$SERVICE" -n 100 --no-pager

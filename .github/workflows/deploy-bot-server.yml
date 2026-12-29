@@ -1,0 +1,109 @@
+name: Deploy bot server
+
+# Builds tacticals-bot-server and deploys it on the machine the self-hosted runner runs on,
+# where it is a systemd service. The API has its own workflow, deploy-api.yml.
+#
+# The repo is public: never add a pull_request trigger here, it would let anyone run code on the runner.
+#
+# The host needs:
+#   - rsync, curl, the ASP.NET Core 8 runtime
+#   - DEPLOY_DIR, writable by the runner's user, and a systemd unit SERVICE with it as its WorkingDirectory
+#   - BotServer__Secret in the unit's environment, the same as the API's: without it the server doesn't start
+#   - passwordless sudo for the runner's user for: systemctl stop/start SERVICE, journalctl -u SERVICE *
+#
+# Battles survive a restart: the game servers start their bots' sessions again (404 on bot/turn),
+# as long as it is back within their RECONNECT_GRACE (60 s).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tacticals-bot-server/**'
+      - 'tactical-api-common/**'
+      - '.github/workflows/deploy-bot-server.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-bot-server
+  cancel-in-progress: false
+
+env:
+  # Override in the repo's Settings > Secrets and variables > Actions > Variables.
+  DEPLOY_DIR: ${{ vars.BOT_DEPLOY_DIR || '/opt/tacticals-bot-server' }}
+  SERVICE: ${{ vars.BOT_SERVICE || 'tacticals-bot-server' }}
+  HEALTH_URL: ${{ vars.BOT_HEALTH_URL || 'http://127.0.0.1:6100/health' }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_NOLOGO: 'true'
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+        env:
+          # The default, /usr/share/dotnet, isn't writable by the runner's user.
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
+
+      - name: Publish
+        run: |
+          rm -rf publish
+          dotnet publish tacticals-bot-server/tacticals-bot-server.csproj \
+            -c Release -r linux-x64 --self-contained false -o publish
+          rm -f publish/appsettings.Development.json
+
+      - name: Check the target
+        run: |
+          # rsync --delete runs on it: only an empty directory or an earlier deployment will do.
+          if [[ ! -d "$DEPLOY_DIR" || ! -w "$DEPLOY_DIR" ]]; then
+            echo "::error::$DEPLOY_DIR doesn't exist or isn't writable by $(whoami)"
+            exit 1
+          fi
+          if [[ -n "$(ls -A "$DEPLOY_DIR")" && ! -f "$DEPLOY_DIR/tacticals-bot-server.dll" ]]; then
+            echo "::error::$DEPLOY_DIR isn't empty and holds no tacticals-bot-server.dll"
+            exit 1
+          fi
+
+      - name: Stop the service
+        id: stop
+        run: sudo -n systemctl stop "$SERVICE"
+
+      - name: Copy the files
+        run: |
+          # The host's own settings survive --delete.
+          rsync -rl --executability --checksum --delete \
+            --exclude='/appsettings.Production.json' \
+            publish/ "$DEPLOY_DIR/"
+
+      - name: Start the service
+        # Also when a step above failed, so that a failed deployment doesn't leave the server down.
+        if: always() && steps.stop.outcome == 'success'
+        run: sudo -n systemctl start "$SERVICE"
+
+      - name: Check that it answers
+        run: |
+          for _ in {1..30}; do
+            if curl -fsS --max-time 5 "$HEALTH_URL"; then
+              echo
+              echo "The bot server is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::$HEALTH_URL doesn't answer"
+          exit 1
+
+      - name: Service log
+        if: failure() && steps.stop.outcome == 'success'
+        run: sudo -n journalctl -u "$SERVICE" -n 100 --no-pager
