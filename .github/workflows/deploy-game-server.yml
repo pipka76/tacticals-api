@@ -1,0 +1,224 @@
+name: Deploy game server
+
+# Exports the Godot dedicated server from the tacticals repo and installs it on the machine the
+# self-hosted runner runs on, where the API starts one per battle. It lives in this repo because the
+# runner is registered here. Start it by hand: a push to tacticals can't trigger it.
+#
+# The repo is public: never add a pull_request trigger here, it would let anyone run code on the runner.
+#
+# Each build gets its own folder in DEPLOY_DIR/releases and the link DEPLOY_DIR/current points at the
+# live one, so running battles finish on the build they started with and the API isn't restarted.
+# To roll back: ln -sfn releases/<name> DEPLOY_DIR/current
+#
+# The host needs:
+#   - DEPLOY_DIR, writable by the runner's user and readable by the API's
+#   - GameServers__WorkingDirectory=DEPLOY_DIR/current in the environment of the API's unit
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit hash of pipka76/tacticals
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-game-server
+  cancel-in-progress: false
+
+env:
+  # The version of the project's Godot.NET.Sdk (tacticals.csproj).
+  GODOT_VERSION: '4.7'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_NOLOGO: 'true'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      release: ${{ steps.name.outputs.release }}
+
+    steps:
+      # Side by side: tacticals.csproj refers to ../tacticals-api-server/tactical-api-common.
+      - uses: actions/checkout@v4
+        with:
+          repository: pipka76/tacticals
+          ref: ${{ inputs.ref }}
+          path: tacticals
+
+      - uses: actions/checkout@v4
+        with:
+          path: tacticals-api-server
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Name the release
+        id: name
+        run: |
+          # The time comes first, so that sorting by name sorts by age.
+          release="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C tacticals rev-parse --short=8 HEAD)"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "Release $release: $(git -C tacticals log -1 --format=%s)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/cache@v4
+        id: godot
+        with:
+          path: |
+            ~/godot
+            ~/.local/share/godot/export_templates
+          key: godot-${{ env.GODOT_VERSION }}-mono-linux-x86_64
+
+      - name: Install Godot
+        if: steps.godot.outputs.cache-hit != 'true'
+        run: |
+          editor="Godot_v${GODOT_VERSION}-stable_mono_linux_x86_64.zip"
+          templates="Godot_v${GODOT_VERSION}-stable_mono_export_templates.tpz"
+          cd "$RUNNER_TEMP"
+          for file in "$editor" "$templates" SHA512-SUMS.txt; do
+            curl -fsSL --retry 3 -O "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/$file"
+          done
+          grep -F -e "  $editor" -e "  $templates" SHA512-SUMS.txt | sha512sum --check --strict
+
+          mkdir -p ~/godot
+          unzip -q "$editor" -d editor
+          mv editor/*/* ~/godot/
+          mv ~/godot/Godot_v*.x86_64 ~/godot/godot
+
+          # Only the Linux ones, all of them are over 1 GB.
+          target=~/.local/share/godot/export_templates/${GODOT_VERSION}.stable.mono
+          mkdir -p "$target"
+          unzip -q -j "$templates" 'templates/linux_*.x86_64' templates/version.txt -d "$target"
+
+      - name: Export
+        working-directory: tacticals
+        run: |
+          # The import needs the C# classes, so they are built first.
+          dotnet build tacticals.csproj
+          ~/godot/godot --headless --path . --import
+          mkdir -p "$RUNNER_TEMP/export"
+          ~/godot/godot --headless --path . --export-release tacticals-server "$RUNNER_TEMP/export/tacticals-server"
+
+          # Godot doesn't always report a failed export in its exit code.
+          cd "$RUNNER_TEMP/export"
+          for file in tacticals-server tacticals-server.pck data_tacticals_linuxbsd_x86_64/tacticals.dll; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::The export has no $file"
+              exit 1
+            fi
+          done
+          chmod +x tacticals-server
+          # An artifact by itself would lose the executable bit.
+          tar -czf "$RUNNER_TEMP/game-server.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-server
+          path: ${{ runner.temp }}/game-server.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    env:
+      # Override in the repo's Settings > Secrets and variables > Actions > Variables.
+      DEPLOY_DIR: ${{ vars.GAME_DEPLOY_DIR || '/opt/tacticals-server' }}
+      # For the test: outside GameServers:MinPort-MaxPort.
+      TEST_PORT: ${{ vars.GAME_TEST_PORT || '21999' }}
+      RELEASE: ${{ needs.build.outputs.release }}
+
+    steps:
+      - name: Check the target
+        run: |
+          if [[ ! -d "$DEPLOY_DIR" || ! -w "$DEPLOY_DIR" ]]; then
+            echo "::error::$DEPLOY_DIR doesn't exist or isn't writable by $(whoami)"
+            exit 1
+          fi
+          if [[ -e "$DEPLOY_DIR/current" && ! -L "$DEPLOY_DIR/current" ]]; then
+            echo "::error::$DEPLOY_DIR/current isn't a link"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: game-server
+          path: game-server
+
+      - name: Unpack
+        run: |
+          # The API's user has to read it.
+          umask 022
+          mkdir -p "$DEPLOY_DIR/releases/$RELEASE"
+          tar -xzf game-server/game-server.tar.gz --no-same-permissions -C "$DEPLOY_DIR/releases/$RELEASE"
+          chmod 755 "$DEPLOY_DIR/releases/$RELEASE"
+          rm -rf game-server
+
+      - name: Test that it starts
+        run: |
+          log="$RUNNER_TEMP/game-server.log"
+          cd "$DEPLOY_DIR/releases/$RELEASE"
+          ./tacticals-server --headless -- --port="$TEST_PORT" --join-timeout=60 > "$log" 2>&1 &
+          server=$!
+          trap 'kill -9 "$server" 2>/dev/null || true' EXIT
+
+          # The API gives it as long (GameServers:StartupTimeoutSeconds).
+          for _ in {1..30}; do
+            if grep -qF 'Server Started!' "$log"; then
+              echo "It starts"
+              exit 0
+            fi
+            kill -0 "$server" 2>/dev/null || break
+            sleep 1
+          done
+          echo "::error::The new build doesn't start, the old one stays live"
+          tail -n 100 "$log"
+          exit 1
+
+      - name: Go live
+        id: live
+        run: |
+          cd "$DEPLOY_DIR"
+          old="$(readlink current || true)"
+          ln -sfn "releases/$RELEASE" current.new
+          mv -T current.new current
+          # When it stopped being the live one, for the clean-up below.
+          if [[ -n "$old" && -d "$old" ]]; then
+            touch "$old/.retired"
+          fi
+          echo "Live: $RELEASE (before: ${old:-none})" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the failed build
+        if: always() && steps.live.outcome != 'success'
+        run: |
+          if [[ -n "$RELEASE" && "$(readlink "$DEPLOY_DIR/current" || true)" != "releases/$RELEASE" ]]; then
+            rm -rf -- "$DEPLOY_DIR/releases/$RELEASE"
+          fi
+
+      - name: Clean up old builds
+        run: |
+          # The last 3 stay. An older one goes 3 hours after it was last live: no battle can still be
+          # running on it then (GameServers:MaxLifetimeMinutes is 2 hours). The processes belong to the
+          # API's user, so this one can't see which build they run.
+          cd "$DEPLOY_DIR/releases"
+          live="$(basename "$(readlink ../current)")"
+          ls -1 | sort | head -n -3 | while read -r name; do
+            [[ "$name" == "$live" ]] && continue
+            if [[ ! -e "$name/.retired" ]]; then
+              touch "$name/.retired"
+            elif [[ -n "$(find "$name/.retired" -mmin +180)" ]]; then
+              echo "Removing $name"
+              rm -rf -- "$name"
+            fi
+          done
