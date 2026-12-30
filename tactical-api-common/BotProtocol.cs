@@ -12,7 +12,7 @@ namespace tacticals_api_server.Domain.Bots;
 public static class BotProtocol
 {
     /// <summary>Raise it with any change an older peer would misread; bot/start refuses another one.</summary>
-    public const int Version = 2;
+    public const int Version = 3;
 
     // Environment variables the API sets on the game server process.
     public const string UrlEnv = "TACTICALS_BOT_URL";
@@ -105,6 +105,32 @@ public class BotGrenadeCrate
     public int Charges { get; set; }
 }
 
+/// <summary>
+/// A crate with a turret in it that the team knows of. One man pulls it (a Board order at it, he
+/// walks up first) and it goes up where a Build order puts it.
+/// </summary>
+public class BotTurretCrate
+{
+    public string Id { get; set; } = string.Empty;
+    public BotPoint Position { get; set; }
+    /// <summary>Who is pulling it, as far as the team can see.</summary>
+    public string? Dragger { get; set; }
+}
+
+/// <summary>
+/// A turret the team knows of, from its own plan on. A Board order gets one man onto a finished one,
+/// Exit with its id among Units gets him off; he is told of as a unit with it as his Carrier.
+/// </summary>
+public class BotTurret
+{
+    public string Id { get; set; } = string.Empty;
+    public BotPoint Position { get; set; }
+    /// <summary>How far it is built (0-1); it can be manned at 1. At 0 the crate may still be on its way.</summary>
+    public float Progress { get; set; }
+    /// <summary>Someone is on it, of any team.</summary>
+    public bool IsManned { get; set; }
+}
+
 /// <summary>The team's own vehicle standing empty, where the team believes it is.</summary>
 public class BotVehicle
 {
@@ -124,6 +150,11 @@ public class BotEnemy
     public float Age { get; set; }
     /// <summary>A heli in the air when last seen: no shell reaches it there.</summary>
     public bool IsFlying { get; set; }
+    /// <summary>
+    /// A soldier at a turret's gun, seen or only heard firing: there is a turret at Position, though
+    /// Turrets has it only once someone has seen it.
+    /// </summary>
+    public bool IsGunner { get; set; }
 }
 
 /// <summary>A villager in sight who hasn't joined anyone.</summary>
@@ -153,6 +184,8 @@ public class BotTurnRequest
     public List<BotEnemy> Enemies { get; set; } = [];
     public List<BotVillager> Villagers { get; set; } = [];
     public List<BotGrenadeCrate> GrenadeCrates { get; set; } = [];
+    public List<BotTurretCrate> TurretCrates { get; set; } = [];
+    public List<BotTurret> Turrets { get; set; } = [];
     public List<BotBase> Bases { get; set; } = [];
 }
 
@@ -173,6 +206,12 @@ public enum BotOrderKind
     Spot,
     /// <summary>Soldiers without a grenade each take one from the crate Target. Points is ignored.</summary>
     Arm,
+    /// <summary>
+    /// Soldiers put up what is in the crate Target at the first of Points (or right by it, where there
+    /// is room), facing the second. One of them has to be pulling it, or be within a few metres. With a
+    /// turret not finished as Target they work on that; Points is ignored.
+    /// </summary>
+    Build,
 }
 
 public class BotOrder

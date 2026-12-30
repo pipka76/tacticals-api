@@ -30,8 +30,8 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
         IBotBrain brain = new RuleBrain();
         var army = brain.Start(request);
         _sessions[request.Session] = new Session(request.Name, brain);
-        logger.LogInformation("{Name} starts, session {Session}, map {Width}x{Height}, army: {Soldiers} soldiers, {Tanks} tanks, {Artillery} artillery, {Grenades} grenade crates",
-            request.Name, request.Session, request.Map.Width, request.Map.Height, army.SoldierCount, army.TankCount, army.ArtiCount, army.GrenadeCrateCount);
+        logger.LogInformation("{Name} starts, session {Session}, map {Width}x{Height}, army: {Soldiers} soldiers, {Tanks} tanks, {Artillery} artillery, {Grenades} grenade crates, {Turrets} turret crates",
+            request.Name, request.Session, request.Map.Width, request.Map.Height, army.SoldierCount, army.TankCount, army.ArtiCount, army.GrenadeCrateCount, army.TurretCrateCount);
         return army;
     }
 

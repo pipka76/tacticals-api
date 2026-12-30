@@ -16,6 +16,10 @@ namespace tacticals_bot_server.Brains;
 /// brought (ArmSoldiers), and numbers alone never decide about a tank (PickTankStance): those with
 /// grenades close in on it, the others stay back, and with nothing to stop it they get out of its reach.
 ///
+/// An army with a turret crate has two guards put the gun up beside the flag, and one of them man it (RaiseTurret).
+/// Attackers who know of an enemy's stay out of its reach while their guns shell it and their tanks
+/// go for its gunner, and storm it when that takes too long or there are none (KeepsOff).
+///
 /// How it goes about it is drawn at the start (AttackPlan), and the way and the base it goes for with
 /// every attack (PickApproach). The guns stay far behind, shell the base they are about to attack,
 /// and go home when the attack is dead (MoveGun); one short of men is filled up, taken over from the
@@ -130,6 +134,27 @@ public class RuleBrain : IBotBrain
     private const float THROW_FROM = 25f;
     /// <summary>Only from a crate this near.</summary>
     private const float ARM_REACH = 60f;
+    /// <summary>
+    /// The turret stands this far from the flag, inside the capture zone since its gunner holds the
+    /// base too, and this many degrees off the front: between two posts, so no guard is in its way.
+    /// </summary>
+    private const float TURRET_RADIUS = 15f;
+    private const float TURRET_ANGLE = 25f;
+    private const int TURRET_BUILDERS = 2;
+    /// <summary>Not up after so long of trying: it isn't going to be.</summary>
+    private const double TURRET_SECONDS = 150;
+    /// <summary>A gunner stands this near the middle of his turret.</summary>
+    private const float GUNNER_SPOT = 3f;
+    /// <summary>A turret fires at 80 m; the men wait for it to fall this far from it.</summary>
+    private const float NEST_REACH = 95f;
+    /// <summary>One known this near the group, or the base it goes for, is in its way.</summary>
+    private const float NEST_NEAR = 130f;
+    /// <summary>A rifle reaches 50 m, and the gunner stands in the open: this near they shoot him rather than turn their backs.</summary>
+    private const float NEST_FIGHT = 55f;
+    /// <summary>What it counts for next to a soldier, on top of its gunner.</summary>
+    private const float NEST_WORTH = 4f;
+    /// <summary>So long in all an attack waits for turrets to fall. After that everyone goes at once.</summary>
+    private const double NEST_SECONDS = 120;
     /// <summary>The attack waits so long, from the first turn on, for those getting grenades.</summary>
     private const double ARM_SECONDS = 45;
 
@@ -193,6 +218,16 @@ public class RuleBrain : IBotBrain
     private readonly Dictionary<string, string> _crews = new();
     /// <summary>Soldiers on their way to a grenade crate.</summary>
     private readonly Dictionary<string, string> _arming = new();
+    /// <summary>Guards busy with the turret: pulling its crate, building it, or on their way to man it.</summary>
+    private readonly HashSet<string> _turretMen = new();
+    private double _turretSeconds;
+    /// <summary>Which side of the front it goes to.</summary>
+    private int _turretSide;
+    /// <summary>Turrets with an enemy on them, where we know of one.</summary>
+    private List<BotTurret> _nests = [];
+    /// <summary>The one the group is kept off by, for the tanks to go for.</summary>
+    private BotPoint? _nest;
+    private double _nestSeconds;
     private double? _startedAt;
     /// <summary>Where and when we lost someone, as long as it says something about who is near there.</summary>
     private readonly List<(BotPoint At, double Time)> _losses = new();
@@ -264,14 +299,15 @@ public class RuleBrain : IBotBrain
         _campDone = _camp == null;
         _plan = AttackPlan.Pick(_random);
         _holds = _plan.HoldSeconds > 0;
+        _turretSide = _random.Next(2) == 0 ? 1 : -1;
 
-        // Each fills the army grid's 30 cells: a soldier or a crate (3 grenades) 1, a tank or a gun 4.
+        // Each fills the army grid's 30 cells: a soldier or a crate (3 grenades, or a turret) 1, a tank or a gun 4.
         ArmySetup[] armies =
         [
-            new() { SoldierCount = 17, TankCount = 2, ArtiCount = 1, GrenadeCrateCount = 1 },
-            new() { SoldierCount = 19, TankCount = 1, ArtiCount = 1, GrenadeCrateCount = 3 },
+            new() { SoldierCount = 16, TankCount = 2, ArtiCount = 1, GrenadeCrateCount = 1, TurretCrateCount = 1 },
+            new() { SoldierCount = 18, TankCount = 1, ArtiCount = 1, GrenadeCrateCount = 3, TurretCrateCount = 1 },
             new() { SoldierCount = 17, TankCount = 1, ArtiCount = 2, GrenadeCrateCount = 1 },
-            new() { SoldierCount = 19, TankCount = 2, GrenadeCrateCount = 3 },
+            new() { SoldierCount = 18, TankCount = 2, GrenadeCrateCount = 3, TurretCrateCount = 1 },
         ];
         // There is no siege without guns.
         return armies[_random.Next(_plan.Shells > 0 ? armies.Length - 1 : armies.Length)];
@@ -288,6 +324,10 @@ public class RuleBrain : IBotBrain
 
         _startedAt ??= turn.Time;
         Remember();
+        _nests = turn.Turrets.Where(t => t.IsManned && turn.Units.All(u => u.Carrier != t.Id))
+            // One only heard so far; of one we have seen we know better whether it is still manned.
+            .Concat(turn.Enemies.Where(e => e.IsGunner && turn.Turrets.All(t => t.Position.DistanceTo(e.Position) > GUNNER_SPOT))
+                .Select(e => new BotTurret { Id = e.Id, Position = e.Position, Progress = 1f, IsManned = true })).ToList();
         var onFoot = turn.Units.Where(u => u.Kind == BotUnitKind.Soldier && u.State != BotUnitState.Inside).ToList();
         LookForGuns();
         CrewVehicles(onFoot);
@@ -300,6 +340,7 @@ public class RuleBrain : IBotBrain
 
         var tanks = turn.Units.Where(u => u.Kind == BotUnitKind.Tank && u.Passengers > 0).ToList();
         bool attacked = IsAttacked(home);
+        RaiseTurret(guards, home, attacked);
         ArmSoldiers(attackers, guards, attacked);
         // Those who have theirs wait for the others, and so do the tanks: they set out together.
         bool isArming = attackers.Any(s => _arming.ContainsKey(s.Id)) && turn.Time - _startedAt < ARM_SECONDS;
@@ -341,6 +382,7 @@ public class RuleBrain : IBotBrain
             PickApproach(home.Position, turn.Bases[next].Position);
         _group = null;
         _prey = null;
+        _nest = null;
         if (isArming)
         {
             FireGuns(null);
@@ -529,8 +571,8 @@ public class RuleBrain : IBotBrain
             return;
         }
 
-        // An enemy tank is for ours to deal with: near enough to fire at it, not nearer.
-        if (_prey is { } prey)
+        // An enemy tank, or a turret's gunner, is for ours to deal with: near enough to fire at it, not nearer.
+        if ((_prey ?? _nest) is { } prey)
         {
             if (tank.Position.DistanceTo(prey) > TANK_DUEL + TANK_SLACK)
             {
@@ -569,6 +611,12 @@ public class RuleBrain : IBotBrain
         if (inRange.MinBy(e => e.Position.DistanceTo(gun.Position)) is { } hidden)
         {
             LeaveTrees(gun, hidden.Position);
+            return;
+        }
+        // Nor on from where it reaches the turret the group waits for.
+        if (_nest is { } nest && InGunRange(gun, nest))
+        {
+            LeaveTrees(gun, nest);
             return;
         }
 
@@ -630,7 +678,9 @@ public class RuleBrain : IBotBrain
         var guns = _turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers >= CREW).ToList();
         // Not at a gun our men are about to take, nor at a heli in the air: the shell bursts on the ground below.
         var known = _turn.Enemies.Where(e => !e.IsFlying && (IsFresh(e) || e.Age < (e.Kind == BotUnitKind.Artillery ? GUESS_GUN_SECONDS : GUESS_SECONDS))
-            && !_crews.ContainsValue(e.Id)).ToList();
+            && !_crews.ContainsValue(e.Id))
+            // A turret stays where it is: always worth a shell, as much as a vehicle in sight.
+            .Concat(_nests.Select(n => new BotEnemy { Id = n.Id, Kind = BotUnitKind.Artillery, Position = n.Position, InSight = true })).ToList();
         var best = known
             .Where(e => guns.Any(g => CanHit(g, e.Position)) && _turn.Units.All(u => u.Position.DistanceTo(e.Position) > SHELL_SAFETY))
             .OrderByDescending(IsFresh)
@@ -668,6 +718,7 @@ public class RuleBrain : IBotBrain
         _taste = _routes.PickTaste(_random, likesCoast);
         _gunTaste = _routes.AvoidForest(_taste);
         _shells = 0;
+        _nestSeconds = 0;
         _siegeSince = null;
         _gatherLeft = GATHER_SECONDS;
         if (_plan.ViaCamp && !_campDone)
@@ -722,7 +773,8 @@ public class RuleBrain : IBotBrain
             .Where(e => (e.InSight || e.Age < CONTACT_SECONDS) && e.Position.DistanceTo(middle) < CONTACT_RADIUS).ToList();
         bool fighting = men.Concat(tanks).Any(u => u.State == BotUnitState.Fighting);
         enemies.RemoveAll(e => e.Kind != BotUnitKind.Soldier && IsHarmless(e, fighting));
-        if (middle.DistanceTo(goal) < (enemies.Count == 0 ? ASSAULT : ON_BASE))
+        bool keepsOff = KeepsOff(men, tanks, guns, enemies, middle, goal);
+        if (!keepsOff && middle.DistanceTo(goal) < (enemies.Count == 0 ? ASSAULT : ON_BASE))
         {
             _line = null;
             foreach (var soldier in men)
@@ -731,7 +783,7 @@ public class RuleBrain : IBotBrain
         }
 
         var enemyTanks = enemies.Where(e => e.Kind == BotUnitKind.Tank).ToList();
-        var stance = enemies.Count == 0 && WaitsOnWay(middle, guns, goal) ? Stance.Gather : PickStance(men, behind, tanks, enemies, enemyTanks, middle);
+        var stance = keepsOff ? Stance.KeepOff : enemies.Count == 0 && WaitsOnWay(middle, guns, goal) ? Stance.Gather : PickStance(men, behind, tanks, enemies, enemyTanks, middle);
         if (enemyTanks.Count > 0 && stance != Stance.FallBack)
             _prey = enemyTanks.MinBy(e => e.Position.DistanceTo(middle))!.Position;
         if (_line == null || NeedsNewLine(_line, stance, middle))
@@ -760,6 +812,22 @@ public class RuleBrain : IBotBrain
                 Points = _line.Stance is Stance.March or Stance.FallBack ? Way(soldier.Position, place) : [place],
             });
         }
+    }
+
+    /// <summary>
+    /// Whether the men wait out of reach of a turret in their way: while there is a tank or a gun to
+    /// deal with it, nobody is upon them, and it hasn't taken too long. Sets _nest.
+    /// </summary>
+    private bool KeepsOff(List<BotUnit> men, List<BotUnit> tanks, List<BotUnit> guns, List<BotEnemy> enemies, BotPoint middle, BotPoint goal)
+    {
+        var nest = _nests.Where(n => n.Position.DistanceTo(middle) < NEST_NEAR).MinBy(n => n.Position.DistanceTo(middle));
+        if (nest == null || _nestSeconds > NEST_SECONDS || men.Any(m => m.Position.DistanceTo(nest.Position) < NEST_FIGHT)
+            || enemies.Any(e => men.Any(m => m.Position.DistanceTo(e.Position) < (e.Kind == BotUnitKind.Tank ? TANK_REACH : e.InSight ? NEST_FIGHT : 0f)))
+            || !(tanks.Any(t => t.Position.DistanceTo(middle) < GATHER_RADIUS) || guns.Any(g => InGunRange(g, nest.Position))))
+            return false;
+        _nestSeconds += _turn.Time - _lastTurn;
+        _nest = nest.Position;
+        return true;
     }
 
     /// <summary>An empty vehicle looks like a manned one; only that nothing ever comes of it gives it away.</summary>
@@ -793,8 +861,9 @@ public class RuleBrain : IBotBrain
             return Stance.Gather;
         }
 
-        // Away from a tank all the way, or they would stop in the middle of its field of fire.
-        if (_line is { Stance: Stance.FallBack } away && enemyTanks.Count > 0
+        bool isInNestReach = _nests.Any(n => men.Any(m => m.Position.DistanceTo(n.Position) < NEST_REACH - TANK_SLACK));
+        // Away from a tank or a turret all the way, or they would stop in the middle of its field of fire.
+        if (_line is { Stance: Stance.FallBack } away && (enemyTanks.Count > 0 || isInNestReach)
             && middle.DistanceTo(away.Middle) > TANK_SLACK && _turn.Time - away.Since < TANK_FALL_BACK_SECONDS)
             return Stance.FallBack;
         // No sooner than it can have made a difference.
@@ -807,11 +876,15 @@ public class RuleBrain : IBotBrain
         var vehicles = enemies.Where(e => e.Kind != BotUnitKind.Soldier).ToList();
         // A heli has no weapon.
         float theirs = TANK_WORTH * enemyTanks.Count
-            + enemies.Count(e => e.Kind == BotUnitKind.Soldier && vehicles.All(v => v.Position.DistanceTo(e.Position) > 3f));
+            + enemies.Count(e => e.Kind == BotUnitKind.Soldier && vehicles.All(v => v.Position.DistanceTo(e.Position) > 3f))
+            + NEST_WORTH * _nests.Count(n => n.Position.DistanceTo(middle) < NEST_REACH);
         if (enemyTanks.Count > 0)
             return PickTankStance(men, ourTanks, enemyTanks, middle, ours >= theirs);
         if (ours >= theirs * PRESS_ODDS)
             return Stance.Press;
+        // Within a turret's reach standing still is the worst they can do: at it, or out of there.
+        if (isInNestReach)
+            return ours >= theirs || _turn.Time - _fellBackAt <= FALL_BACK_PAUSE ? Stance.Press : Stance.FallBack;
         if (ours < theirs * FALL_BACK_ODDS && _turn.Time - _fellBackAt > FALL_BACK_PAUSE)
             return Stance.FallBack;
         return Stance.Hold;
@@ -858,6 +931,11 @@ public class RuleBrain : IBotBrain
             case Stance.March:
                 to = Along(Way(middle, NextOnWay(middle, goal)), middle, BOUND);
                 facing = Towards(middle, to);
+                break;
+            case Stance.KeepOff:
+                facing = Towards(middle, _nest!.Value);
+                if (middle.DistanceTo(_nest.Value) < NEST_REACH)
+                    to = new BotPoint(_nest.Value.X - facing.X * NEST_REACH, _nest.Value.Y - facing.Y * NEST_REACH);
                 break;
             case Stance.Hold or Stance.Press or Stance.FallBack:
                 var them = MiddleOf(enemies.Select(e => e.Position).ToList());
@@ -984,6 +1062,74 @@ public class RuleBrain : IBotBrain
     }
 
     /// <summary>
+    /// Has guards put up the turret the army brought, and one of them man it, again when he has fallen.
+    /// While the base is attacked nobody builds. Those at it are taken out of <paramref name="guards"/>.
+    /// </summary>
+    private void RaiseTurret(List<BotUnit> guards, BotBase home, bool attacked)
+    {
+        var turret = _turn.Turrets.Where(t => t.Position.DistanceTo(home.Position) < ON_BASE).MaxBy(t => t.Progress);
+        if (turret != null && _turn.Units.FirstOrDefault(u => u.Carrier == turret.Id) is { } gunner)
+        {
+            _turretMen.Clear();
+            // Sent out with the last of them (SallyOut).
+            if (!_guards.Contains(gunner.Id) && IsNews(gunner, "leave the turret"))
+                _orders.Add(new BotOrder { Kind = BotOrderKind.Exit, Units = [turret.Id], Points = [_routes.Middle] });
+            return;
+        }
+
+        bool isUp = turret is { Progress: >= 1f };
+        var crate = turret != null ? null : _turn.TurretCrates
+            .Where(c => c.Position.DistanceTo(home.Position) < ARM_REACH && (c.Dragger == null || guards.Any(g => g.Id == c.Dragger)))
+            .OrderBy(c => c.Dragger == null).ThenBy(c => c.Position.DistanceTo(home.Position)).FirstOrDefault();
+        int wanted = isUp
+            ? turret!.IsManned || IsEnemyNear(turret.Position, GUN_OVERRUN) ? 0 : 1
+            : attacked || _turretSeconds > TURRET_SECONDS || (turret == null && crate == null) ? 0 : TURRET_BUILDERS;
+        if (isUp)
+            _turretSeconds = 0;
+        else if (wanted > 0)
+            _turretSeconds += _turn.Time - Math.Max(_lastTurn, _startedAt!.Value);
+
+        var at = turret?.Position ?? crate?.Position ?? home.Position;
+        var men = guards.Where(g => _turretMen.Contains(g.Id) || g.State != BotUnitState.Fighting)
+            .OrderBy(g => g.Id != crate?.Dragger).ThenBy(g => !_turretMen.Contains(g.Id)).ThenBy(g => g.Position.DistanceTo(at))
+            .Take(wanted).ToList();
+        // The others back to their posts: Defend leaves alone who is busy.
+        foreach (var man in guards.Where(g => _turretMen.Contains(g.Id) && !men.Contains(g) && g.State is BotUnitState.Busy or BotUnitState.Boarding))
+            PatrolTo(man, home.Position, "leave the turret");
+        _turretMen.Clear();
+        _turretMen.UnionWith(men.Select(m => m.Id));
+        guards.RemoveAll(men.Contains);
+        men.RemoveAll(m => m.State is BotUnitState.Fighting or BotUnitState.Boarding);
+        if (men.Count == 0)
+            return;
+
+        if (isUp)
+        {
+            if (IsNews(men[0], $"man {turret!.Id}"))
+                _orders.Add(new BotOrder { Kind = BotOrderKind.Board, Units = [men[0].Id], Target = turret.Id });
+        }
+        else if (turret != null)
+        {
+            var told = men.Where(m => IsNews(m, $"build {turret.Id}")).Select(m => m.Id).ToList();
+            if (told.Count > 0)
+                _orders.Add(new BotOrder { Kind = BotOrderKind.Build, Units = told, Target = turret.Id });
+        }
+        else if (crate!.Dragger == null)
+        {
+            // One man pulls it; the other comes along once there is a place to build at.
+            if (men.Count == _turretMen.Count && IsNews(men[0], $"pull {crate.Id}"))
+                _orders.Add(new BotOrder { Kind = BotOrderKind.Board, Units = [men[0].Id], Target = crate.Id });
+        }
+        else if (men[0].Id == crate.Dragger && IsNews(men[0], $"place {crate.Id}"))
+        {
+            var front = Towards(home.Position, _routes.Middle);
+            double angle = Math.Atan2(front.Y, front.X) + _turretSide * TURRET_ANGLE * Math.PI / 180;
+            var spot = _routes.OpenNear(new BotPoint(home.Position.X + TURRET_RADIUS * (float)Math.Cos(angle), home.Position.Y + TURRET_RADIUS * (float)Math.Sin(angle)));
+            _orders.Add(new BotOrder { Kind = BotOrderKind.Build, Units = men.Select(m => m.Id).ToList(), Target = crate.Id, Points = [spot, _routes.Middle] });
+        }
+    }
+
+    /// <summary>
     /// With the attack dead those at home wait: whoever beat it is on his way here. Once nobody has
     /// come for long enough they go out themselves, together and with the tank, all but one man; and
     /// after as long again he goes too, or two last guards would sit in their bases for ever.
@@ -1000,7 +1146,9 @@ public class RuleBrain : IBotBrain
         if (_guards.Count == 0)
             foreach (var gun in _turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers > 0))
                 _orders.Add(new BotOrder { Kind = BotOrderKind.Exit, Units = [gun.Id], Points = [_routes.Middle] });
-        foreach (var id in _guards.Take(Math.Max(1, _guards.Count - 1)).ToList())
+        // The one at the turret stays the longest; RaiseTurret gets him off it.
+        foreach (var id in _guards.OrderBy(id => _turn.Turrets.Any(t => t.Id == _turn.Units.First(u => u.Id == id).Carrier))
+                     .Take(Math.Max(1, _guards.Count - 1)).ToList())
             _guards.Remove(id);
     }
 

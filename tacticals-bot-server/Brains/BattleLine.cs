@@ -14,6 +14,8 @@ public enum Stance
     Press,
     /// <summary>Clearly weaker: back towards the guns.</summary>
     FallBack,
+    /// <summary>A manned turret ahead: out of its reach while the tanks and guns see to it.</summary>
+    KeepOff,
 }
 
 /// <summary>
