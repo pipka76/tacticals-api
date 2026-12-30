@@ -563,7 +563,7 @@ public class RuleBrain : IBotBrain
         if (gun.State == BotUnitState.Fighting || IsEnemyNear(gun.Position, GUN_OVERRUN))
             return;
         // It can't fire on the move, and from here it reaches them, unless trees are in the way.
-        var inRange = _turn.Enemies.Where(e => IsFresh(e) && InGunRange(gun, e.Position)).ToList();
+        var inRange = _turn.Enemies.Where(e => !e.IsFlying && IsFresh(e) && InGunRange(gun, e.Position)).ToList();
         if (inRange.Any(e => _routes.CanShell(gun.Position, e.Position)))
             return;
         if (inRange.MinBy(e => e.Position.DistanceTo(gun.Position)) is { } hidden)
@@ -628,8 +628,8 @@ public class RuleBrain : IBotBrain
         if (_turn.Time - _firedAt < GUN_RELOAD_SECONDS)
             return;
         var guns = _turn.Units.Where(u => u.Kind == BotUnitKind.Artillery && u.Passengers >= CREW).ToList();
-        // Not at a gun our men are about to take.
-        var known = _turn.Enemies.Where(e => (IsFresh(e) || e.Age < (e.Kind == BotUnitKind.Artillery ? GUESS_GUN_SECONDS : GUESS_SECONDS))
+        // Not at a gun our men are about to take, nor at a heli in the air: the shell bursts on the ground below.
+        var known = _turn.Enemies.Where(e => !e.IsFlying && (IsFresh(e) || e.Age < (e.Kind == BotUnitKind.Artillery ? GUESS_GUN_SECONDS : GUESS_SECONDS))
             && !_crews.ContainsValue(e.Id)).ToList();
         var best = known
             .Where(e => guns.Any(g => CanHit(g, e.Position)) && _turn.Units.All(u => u.Position.DistanceTo(e.Position) > SHELL_SAFETY))

@@ -122,6 +122,8 @@ public class BotEnemy
     public bool InSight { get; set; }
     /// <summary>Seconds since it went out of sight (or has been in it).</summary>
     public float Age { get; set; }
+    /// <summary>A heli in the air when last seen: no shell reaches it there.</summary>
+    public bool IsFlying { get; set; }
 }
 
 /// <summary>A villager in sight who hasn't joined anyone.</summary>
