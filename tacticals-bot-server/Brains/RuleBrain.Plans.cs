@@ -4,23 +4,29 @@ namespace tacticals_bot_server.Brains;
 
 /// <summary>
 /// Changing plans. An attack that has lost half its men goes home to the others (WatchAttack); from there
-/// everyone goes out again by another strategy, one that what is left of the army can play (SwitchPlan).
-/// Once the battle has lasted NO_WAITING_SECONDS nobody waits for anything any more (IsLate).
+/// they go out again by another strategy, one that what is left of the army can play (SwitchPlan) - but only with
+/// good odds (IsWorthAttacking). Without, everyone stays and holds the base, however long the battle lasts
+/// (_stays): a last stand far from home only gives the base away. Some always stay as guards.
 /// </summary>
 public partial class RuleBrain
 {
+    /// <summary>From here on nobody waits any longer for guns, recruits or a first flight (IsLate).</summary>
     private const double NO_WAITING_SECONDS = 480;
     /// <summary>Fewer than so many aren't an attack that can be beaten: they go through with it.</summary>
     private const int ATTACK_SIZE = 4;
-    /// <summary>With fewer than so many on foot at home there is no new attack yet: they keep the base (SallyOut).</summary>
-    private const int NEW_ATTACK_SIZE = 6;
     /// <summary>Within this of the flag they are back.</summary>
     private const float REGROUPED = 100f;
     /// <summary>They run so long; after that they fight whoever they meet on the way.</summary>
     private const double RUN_SECONDS = 25;
     private const double REGROUP_SECONDS = 240;
-    /// <summary>Whoever beat the attack is there by then, if he is coming.</summary>
-    private const double NEXT_HOLD_SECONDS = 90;
+    /// <summary>About how many men an army has; what the enemies must still have, less those we know dead.</summary>
+    private const int ARMY_MEN = 18;
+    /// <summary>So many times as many as the enemy have to go, and at least so many. A tank counts for several.</summary>
+    private const float GOOD_ODDS = 1.2f;
+    private const int MIN_ATTACK = 3;
+    private const int TANK_AS_MEN = 4;
+    /// <summary>An enemy who was known a turn ago and isn't now is dead, unless he was simply lost for as long as anyone is remembered (60 s).</summary>
+    private const float FORGOTTEN_SECONDS = 55f;
 
     /// <summary>Everyone who has gone out with this attack, dead or alive.</summary>
     private readonly HashSet<string> _sent = new();
@@ -28,9 +34,56 @@ public partial class RuleBrain
     private double? _regroupSince;
     /// <summary>Whether anyone has ever been sent to the villagers' camp.</summary>
     private bool _wentToCamp;
-    private bool _allOut;
+    /// <summary>Everyone holds the base, until an attack is worth it.</summary>
+    private bool _stays;
+    /// <summary>Enemy soldiers known the last turn, and all those known dead.</summary>
+    private Dictionary<string, float> _knownMen = new();
+    private readonly HashSet<string> _killed = new();
 
     private bool IsLate => _turn.Time - _startedAt > NO_WAITING_SECONDS;
+
+    private void CountKills()
+    {
+        var known = _turn.Enemies.Where(e => e.Kind == BotUnitKind.Soldier).ToDictionary(e => e.Id, e => e.InSight ? 0f : e.Age);
+        _killed.UnionWith(_knownMen.Where(m => m.Value < FORGOTTEN_SECONDS && !known.ContainsKey(m.Key)).Select(m => m.Key));
+        _killed.ExceptWith(known.Keys);
+        _knownMen = known;
+    }
+
+    /// <summary>How many men stay as guards of so many on foot.</summary>
+    private int GuardsOf(int men) => Math.Min(_plan.Guards, (int)Math.Ceiling(men * GUARD_SHARE));
+
+    /// <summary>
+    /// Whether those who could go would have good odds: against all the men one enemy must have left, by the kills we
+    /// know of, or all we know of if that is more. And with something against a tank or a manned turret, if there is one.
+    /// </summary>
+    private bool IsWorthAttacking()
+    {
+        int enemyBases = _turn.Bases.Count(b => !b.IsMine && !b.HasFallen);
+        if (enemyBases == 0)
+            return false;
+        var men = _turn.Units.Where(u => u.Kind == BotUnitKind.Soldier && u.State != BotUnitState.Inside && !_crews.ContainsKey(u.Id)).ToList();
+        int going = men.Count - GuardsOf(men.Count);
+        // One of them stays with the guards.
+        int tanks = Math.Max(0, _turn.Units.Count(u => u.Kind == BotUnitKind.Tank && u.Passengers >= CREW) - 1);
+        bool hasGun = _turn.Units.Any(u => u.Kind == BotUnitKind.Artillery && u.Passengers >= CREW);
+        if (_turn.Enemies.Any(e => e.Kind == BotUnitKind.Tank) && tanks == 0 && men.All(m => !m.HasRocket) && men.Count(m => m.HasGrenade) < 2)
+            return false;
+        if (_nests.Count > 0 && tanks == 0 && !hasGun)
+            return false;
+        float left = Math.Max(_knownMen.Count, (float)(ARMY_MEN * enemyBases - _killed.Count) / enemyBases);
+        return going >= MIN_ATTACK && going + tanks * TANK_AS_MEN >= GOOD_ODDS * left;
+    }
+
+    /// <summary>Ends the waiting at home once an attack is worth it.</summary>
+    private void ConsiderGoing(List<BotUnit> free, BotBase home, bool attacked)
+    {
+        if (!_stays || attacked || !IsWorthAttacking())
+            return;
+        _stays = false;
+        SwitchPlan();
+        SplitAnew(free, home);
+    }
 
     /// <summary>
     /// Notes who is out attacking, and calls the attack off once half of them are dead: unless they are taking the
@@ -38,7 +91,7 @@ public partial class RuleBrain
     /// </summary>
     private void WatchAttack(List<BotUnit> attackers)
     {
-        if (_regroupSince != null || _holds || IsCampFlownTo)
+        if (_regroupSince != null || _holds || _stays || IsCampFlownTo)
             return;
         _sent.UnionWith(attackers.Select(a => a.Id));
         int left = _turn.Units.Count(u => _sent.Contains(u.Id));
@@ -56,26 +109,22 @@ public partial class RuleBrain
         if (_post != null)
             // An airborne army goes back to waiting with its gun.
             BeginPost();
-        else if (IsLate)
-            // No time to go home first.
-            SwitchPlan();
         else
             _regroupSince = _turn.Time;
     }
 
     /// <summary>
     /// Leads what is left of the attack home. Returns those who are there already; once all are, or it takes too
-    /// long, the next attack begins.
+    /// long, everyone stays until another attack is worth it.
     /// </summary>
-    private List<BotUnit> Regroup(List<BotUnit> attackers, List<BotUnit> free, BotBase home)
+    private List<BotUnit> Regroup(List<BotUnit> attackers, BotBase home)
     {
         double since = _turn.Time - _regroupSince!.Value;
         var back = attackers.Where(a => a.Position.DistanceTo(home.Position) < REGROUPED).ToList();
-        if (back.Count == attackers.Count || since > REGROUP_SECONDS || IsLate)
+        if (back.Count == attackers.Count || since > REGROUP_SECONDS)
         {
             _regroupSince = null;
-            SwitchPlan();
-            SplitAnew(free, home);
+            _stays = true;
             return attackers;
         }
         foreach (var man in attackers.Except(back))
@@ -93,7 +142,7 @@ public partial class RuleBrain
     {
         var men = free.Where(s => !_campSquad.Contains(s.Id)).OrderBy(s => s.Position.DistanceTo(home.Position)).ToList();
         _guards.ExceptWith(men.Select(m => m.Id));
-        int guards = IsLate ? 1 : men.Count < NEW_ATTACK_SIZE ? men.Count : Math.Min(_plan.Guards, (int)Math.Ceiling(men.Count * GUARD_SHARE));
+        int guards = GuardsOf(men.Count);
         _guards.UnionWith(men.Take(guards).Select(m => m.Id));
         if (!_plan.ViaCamp || _wentToCamp || guards == men.Count)
             return;
@@ -119,33 +168,11 @@ public partial class RuleBrain
             && (p.Shells == 0 || has(BotUnitKind.Artillery))
             && (p.Name != "armour" || has(BotUnitKind.Tank))
             && (!p.ViaCamp || (_camp != null && !_wentToCamp && !IsLate))
-            && !(p.Holds && IsLate));
-        _tankStaysHome = !_plan.TanksAttack && !IsLate;
+            // They have waited already.
+            && !p.Holds);
+        _tankStaysHome = !_plan.TanksAttack;
         _sent.Clear();
         (_target, _via, _line) = (null, null, null);
-        _holds = _plan.Holds;
-        _lastAttacked = null;
-        _holdUntil = _turn.Time + NEXT_HOLD_SECONDS + HOLD_LONGER * _random.NextDouble();
-    }
-
-    /// <summary>Late in the battle everyone goes, all but one man; he stays at the turret, if we have one.</summary>
-    private void GoAllOut()
-    {
-        // An airborne attack has its own end, and waits after it (RuleBrain.Airborne).
-        if (_allOut || !IsLate || _assault != AssaultStage.Over || _post != null)
-            return;
-        _allOut = true;
         _holds = false;
-        _tankStaysHome = false;
-        _campDone = true;
-        _campSquad.Clear();
-        ReleaseGuards(1);
-    }
-
-    private void ReleaseGuards(int staying)
-    {
-        foreach (var id in _guards.OrderBy(id => _turn.Turrets.Any(t => t.Id == _turn.Units.First(u => u.Id == id).Carrier))
-                     .Take(Math.Max(0, _guards.Count - staying)).ToList())
-            _guards.Remove(id);
     }
 }

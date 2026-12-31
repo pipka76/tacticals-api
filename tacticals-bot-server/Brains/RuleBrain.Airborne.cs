@@ -11,10 +11,10 @@ namespace tacticals_bot_server.Brains;
 ///
 /// There is one drop only. However it ends, nobody attacks again with the few men left: the gun the army brought,
 /// which stands empty until then, goes POST_OUT towards the middle of the map, from where it reaches far more, the
-/// men wait just ahead of it, all but the guards, and the helis look out for it (WaitAtPost). It changes its place after every
-/// shot, since the enemy hears where it fired from, and comes nearer to one just out of its range (MovePostedGun).
+/// helis look out for it, and all the men hold the base. The gun changes its place after every shot, since the enemy
+/// hears where it fired from, and comes nearer to one just out of its range (MovePostedGun).
 /// Only late in the battle, and only with good odds (IsWorthAttacking), they go out once more by another strategy,
-/// the guards staying; beaten, they come back to the gun.
+/// the guards staying; beaten, they come back to this.
 /// </summary>
 public partial class RuleBrain
 {
@@ -55,15 +55,6 @@ public partial class RuleBrain
 
     /// <summary>After the drop the gun stands this far from our flag, towards the middle of the map.</summary>
     private const float POST_OUT = 200f;
-    /// <summary>The men wait this far ahead of it; one further than POST_REACH from there is on his way.</summary>
-    private const float POST_AHEAD = 40f;
-    private const float POST_REACH = 100f;
-    /// <summary>It moves so far after a shot, but stays this near its post.</summary>
-    private const float SHIFT = 32f;
-    private const float SHIFT_LEASH = 65f;
-    /// <summary>The shell is out by then; and the move is over by then.</summary>
-    private const double SHOT_SECONDS = 2;
-    private const double SHIFT_SECONDS = 15;
     /// <summary>An enemy so little out of range is worth going nearer to, at most so far from its post.</summary>
     private const float JUST_OUT = 90f;
     private const float REACH_LEASH = 130f;
@@ -71,9 +62,6 @@ public partial class RuleBrain
     private const float REACH_SPARE = 20f;
     /// <summary>A heli looking out for it is so far ahead of it: what it sees from there the gun still reaches.</summary>
     private const float POST_LOOKOUT = 210f;
-    /// <summary>So many besides the guards are enough for another attack once it is late.</summary>
-    private const int BIG_ENOUGH = 8;
-
     private enum AssaultStage { Waiting, Loading, Flying, Landed, Posted, Over }
 
     private class Lift(string heli, List<string> men)
@@ -93,10 +81,8 @@ public partial class RuleBrain
     /// <summary>Since when there has been nowhere to land.</summary>
     private double? _noLandingSince;
     private double _landedAt;
-    /// <summary>Where the gun belongs after the drop, and the last shot it has changed its place for.</summary>
+    /// <summary>Where the gun belongs after the drop.</summary>
     private BotPoint? _post;
-    private double _shiftedFor = double.NegativeInfinity;
-    private double _shiftedAt = double.NegativeInfinity;
     private int _assaultBase;
     private BotPoint? _landing;
     private BotPoint? _assaultTurret;
@@ -122,7 +108,7 @@ public partial class RuleBrain
     }
 
     /// <summary>One turn of it.</summary>
-    private void Assault(BotBase home, bool attacked)
+    private void Assault(List<BotUnit> free, BotBase home, bool attacked)
     {
         var alive = _turn.Units.Select(u => u.Id).ToHashSet();
         _jumpers.RemoveWhere(id => !alive.Contains(id));
@@ -139,6 +125,7 @@ public partial class RuleBrain
         {
             EndAssault();
             SwitchPlan();
+            SplitAnew(free, home);
         }
 
         // Nobody else looks after a turret away from home.
@@ -153,7 +140,13 @@ public partial class RuleBrain
     {
         bool hasHeli = _turn.Vehicles.Any(v => v.Kind == BotUnitKind.Heli);
         // It may not be told of on the very first turn.
-        if (IsLate || _jumpers.Count < MIN_ABOARD || (!hasHeli && _turn.Time - _startedAt > 5))
+        // Too late for a race, or too few left for it: they stay.
+        if (IsLate || _jumpers.Count < MIN_ABOARD)
+        {
+            BeginPost();
+            return;
+        }
+        if (!hasHeli && _turn.Time - _startedAt > 5)
         {
             EndAssault();
             return;
@@ -167,28 +160,14 @@ public partial class RuleBrain
             EndAssault();
     }
 
-    /// <summary>
-    /// Whether those at the gun, the guards apart, would have a chance: enough of them, twice as many as all enemies
-    /// known of, and neither a tank nor a manned turret about, which riflemen can do nothing against.
-    /// </summary>
-    private bool IsWorthAttacking()
-    {
-        int men = _turn.Units.Count(u => u.Kind == BotUnitKind.Soldier && u.State != BotUnitState.Inside && !_crews.ContainsKey(u.Id) && !_guards.Contains(u.Id));
-        return men >= BIG_ENOUGH && _target is { } target && !_turn.Bases[target].HasFallen
-            && men >= 2 * _turn.Enemies.Count(e => e.Kind == BotUnitKind.Soldier)
-            && _nests.Count == 0 && _flak.All(f => f.Man != null || f.At.DistanceTo(_turn.Bases[target].Position) > BASE_REACH)
-            && _turn.Enemies.All(e => e.Kind != BotUnitKind.Tank);
-    }
-
-    /// <summary>The drop is decided, one way or the other: from now on they wait with the gun.</summary>
+    /// <summary>The drop is decided, one way or the other: from now on they hold the base, and the gun does the rest.</summary>
     private void BeginPost()
     {
         _assault = AssaultStage.Posted;
         _jumpers.Clear();
         _lifts.Clear();
-        _holds = true;
+        _holds = false;
         _line = null;
-        _shiftedFor = _firedAt;
     }
 
     private BotPoint PostOf(BotBase home)
@@ -200,95 +179,6 @@ public partial class RuleBrain
         var post = _routes.ClearingNear(new BotPoint(home.Position.X + front.X * out_, home.Position.Y + front.Y * out_), _routes.Middle);
         _post = post;
         return post;
-    }
-
-    /// <summary>Keeps the guards up to strength from those near home.</summary>
-    private void FillGuards(List<BotUnit> free, BotBase home)
-    {
-        foreach (var man in free.Where(s => !_guards.Contains(s.Id) && s.Position.DistanceTo(home.Position) < RECALL_RADIUS)
-                     .OrderBy(s => s.Position.DistanceTo(home.Position)).Take(_plan.Guards - _guards.Count).ToList())
-            _guards.Add(man.Id);
-    }
-
-    /// <summary>Whoever is on foot and no guard waits ahead of the gun; those who come from the drop walk there each on his own.</summary>
-    private void WaitAtPost(List<BotUnit> men, List<BotUnit> tanks, List<BotUnit> guns, BotBase home)
-    {
-        var post = PostOf(home);
-        var front = Towards(home.Position, _routes.Middle);
-        var spot = _routes.OpenNear(new BotPoint(post.X + front.X * POST_AHEAD, post.Y + front.Y * POST_AHEAD));
-        var there = men.Where(m => m.Position.DistanceTo(spot) < POST_REACH).ToList();
-        foreach (var man in men.Except(there))
-            if (man.State != BotUnitState.Fighting)
-                PatrolTo(man, spot, "to the gun");
-        if (there.Count > 0)
-            LeadGroup(there, tanks, guns, home, _routes.Middle, -1, spot);
-        else
-            _line = null;
-    }
-
-    /// <summary>
-    /// After every shot to another place near its post; nearer to an enemy just out of range; else back to its post.
-    /// </summary>
-    private void MovePostedGun(BotUnit gun, BotBase home)
-    {
-        if (gun.State == BotUnitState.Fighting || IsEnemyNear(gun.Position, GUN_OVERRUN))
-            return;
-        var post = PostOf(home);
-        var enemies = _turn.Enemies.Where(e => !e.IsFlying && IsFresh(e)).Select(e => (e.Id, e.Position))
-            .Concat(_nests.Select(n => (n.Id, n.Position))).ToList();
-        var inRange = enemies.Where(e => InGunRange(gun, e.Position)).Select(e => (BotPoint?)e.Position)
-            .MinBy(p => p!.Value.DistanceTo(gun.Position));
-
-        if (_firedAt > _shiftedFor)
-        {
-            if (_turn.Time - _firedAt < SHOT_SECONDS)
-                return;
-            _shiftedFor = _firedAt;
-            if (ShiftFrom(gun.Position, post, inRange) is { } next && IsNews(gun, $"shift {_firedAt}"))
-            {
-                _shiftedAt = _turn.Time;
-                _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = _routes.Find(gun.Position, next, _gunTaste) });
-                return;
-            }
-        }
-        if (gun.State == BotUnitState.Moving && _turn.Time - _shiftedAt < SHIFT_SECONDS)
-            return;
-
-        if (inRange is { } target)
-        {
-            LeaveTrees(gun, target);
-            return;
-        }
-        foreach (var (id, at) in enemies.Where(e => e.Position.DistanceTo(gun.Position) is > GUN_MAX_RANGE and < GUN_MAX_RANGE + JUST_OUT)
-                     .OrderBy(e => e.Position.DistanceTo(gun.Position)))
-        {
-            var way = Towards(gun.Position, at);
-            float ahead = gun.Position.DistanceTo(at) - GUN_MAX_RANGE + REACH_SPARE;
-            var spot = _routes.ClearingNear(new BotPoint(gun.Position.X + way.X * ahead, gun.Position.Y + way.Y * ahead), at, GUN_MAX_RANGE);
-            if (spot.DistanceTo(post) > REACH_LEASH || spot.DistanceTo(at) > GUN_MAX_RANGE)
-                continue;
-            if (IsNews(gun, $"reach {id}"))
-                _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = _routes.Find(gun.Position, spot, _gunTaste) });
-            return;
-        }
-        if (gun.Position.DistanceTo(post) > SHIFT_LEASH && IsNews(gun, "to its post"))
-            _orders.Add(new BotOrder { Kind = BotOrderKind.Move, Units = [gun.Id], Points = _routes.Find(gun.Position, post, _gunTaste) });
-    }
-
-    /// <summary>Another place near the post, from where it still reaches whom it was firing at.</summary>
-    private BotPoint? ShiftFrom(BotPoint gun, BotPoint post, BotPoint? target)
-    {
-        float leash = Math.Max(SHIFT_LEASH, gun.DistanceTo(post));
-        double start = _random.NextDouble() * Math.Tau;
-        for (int i = 0; i < 12; i++)
-        {
-            var spot = PointAt(gun, start + i * Math.Tau / 12, SHIFT);
-            if (OnMap(spot) != spot || spot.DistanceTo(post) > leash || _routes.OpenNear(spot).DistanceTo(spot) > 1f)
-                continue;
-            if (target is not { } at || (at.DistanceTo(spot) is >= GUN_MIN_RANGE and <= GUN_MAX_RANGE && _routes.CanShell(spot, at)))
-                return spot;
-        }
-        return null;
     }
 
     private void EndAssault()

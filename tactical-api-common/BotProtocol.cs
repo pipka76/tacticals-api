@@ -207,7 +207,7 @@ public enum BotOrderKind
     Board,
     /// <summary>Everyone inside Units gets out towards the first of Points.</summary>
     Exit,
-    /// <summary>Every fully crewed gun of the team in range shells the first of Points. Units is ignored.</summary>
+    /// <summary>The guns among Units, or with no Units every gun of the team, shell the first of Points, if they are manned and in range.</summary>
     Fire,
     /// <summary>Soldiers stop and watch towards the first of Points through binoculars, holding fire.</summary>
     Spot,
