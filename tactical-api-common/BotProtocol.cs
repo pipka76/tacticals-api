@@ -12,7 +12,7 @@ namespace tacticals_api_server.Domain.Bots;
 public static class BotProtocol
 {
     /// <summary>Raise it with any change an older peer would misread; bot/start refuses another one.</summary>
-    public const int Version = 3;
+    public const int Version = 4;
 
     // Environment variables the API sets on the game server process.
     public const string UrlEnv = "TACTICALS_BOT_URL";
@@ -94,6 +94,8 @@ public class BotUnit
     public int Passengers { get; set; }
     /// <summary>A soldier carrying a grenade: the one thing on foot that hurts a tank.</summary>
     public bool HasGrenade { get; set; }
+    /// <summary>A heli off the ground.</summary>
+    public bool IsFlying { get; set; }
 }
 
 /// <summary>A crate of grenades the team knows of, lying about for anyone to take from.</summary>
@@ -212,6 +214,13 @@ public enum BotOrderKind
     /// turret not finished as Target they work on that; Points is ignored.
     /// </summary>
     Build,
+    /// <summary>
+    /// Helis fly straight to the first of Points, drop everyone but the pilot there by parachute and
+    /// hover on; tanks drive there and let out whoever isn't crew.
+    /// </summary>
+    Deploy,
+    /// <summary>Helis fly straight to the first of Points and land there; nobody gets out.</summary>
+    Land,
 }
 
 public class BotOrder
