@@ -27,12 +27,24 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
     public ArmySetup Start(BotStartRequest request)
     {
         // The one place that picks a brain.
-        IBotBrain brain = new RuleBrain();
+        IBotBrain brain = new RuleBrain(NextStrategy());
         var army = brain.Start(request);
         _sessions[request.Session] = new Session(request.Name, brain);
-        logger.LogInformation("{Name} starts, session {Session}, map {Width}x{Height}, army: {Soldiers} soldiers, {Tanks} tanks, {Helis} helis, {Artillery} artillery, {Grenades} grenade crates, {Turrets} turret crates",
-            request.Name, request.Session, request.Map.Width, request.Map.Height, army.SoldierCount, army.TankCount, army.HeliCount, army.ArtiCount, army.GrenadeCrateCount, army.TurretCrateCount);
+        logger.LogInformation("{Name} starts, session {Session}, map {Width}x{Height}, strategy: {Strategy}, army: {Soldiers} soldiers, {Tanks} tanks, {Helis} helis, {Artillery} artillery, {Grenades} grenade, {Rockets} rocket, {Turrets} turret crates",
+            request.Name, request.Session, request.Map.Width, request.Map.Height, brain.Strategy, army.SoldierCount, army.TankCount, army.HeliCount, army.ArtiCount, army.GrenadeCrateCount, army.RocketCrateCount, army.TurretCrateCount);
         return army;
+    }
+
+    private int _strategiesGiven;
+
+    /// <summary>
+    /// BotServer:Strategies names the strategies to play, handed out in turn ("rush,siege" pits those two
+    /// against each other), for trying them out; empty, every bot draws its own.
+    /// </summary>
+    private string? NextStrategy()
+    {
+        var names = (configuration["BotServer:Strategies"] ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return names.Length == 0 ? null : names[(Interlocked.Increment(ref _strategiesGiven) - 1) % names.Length];
     }
 
     /// <summary>The bot's orders, or null if the session isn't known.</summary>
@@ -48,7 +60,10 @@ public class BotSessions(ILogger<BotSessions> logger, IConfiguration configurati
         lock (session)
         {
             session.LastUsedUtc = DateTime.UtcNow;
+            var strategy = session.Brain.Strategy;
             var orders = session.Brain.Turn(request);
+            if (session.Brain.Strategy != strategy)
+                logger.LogInformation("{Name} {Time:0}s: changes from {Old} to {New}, session {Session}", session.Name, request.Time, strategy, session.Brain.Strategy, request.Session);
             if (session.Turns++ == 0)
                 logger.LogInformation("{Name} plays its first turn, session {Session}: {Units} units, {Orders} orders",
                     session.Name, request.Session, request.Units.Count, orders.Count);

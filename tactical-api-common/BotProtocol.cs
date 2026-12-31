@@ -94,16 +94,18 @@ public class BotUnit
     public int Passengers { get; set; }
     /// <summary>A soldier carrying a grenade: the one thing on foot that hurts a tank.</summary>
     public bool HasGrenade { get; set; }
+    /// <summary>A soldier carrying a rocket: he fires it by himself at an enemy tank or heli within 120 m that he has in view.</summary>
+    public bool HasRocket { get; set; }
     /// <summary>A heli off the ground.</summary>
     public bool IsFlying { get; set; }
 }
 
-/// <summary>A crate of grenades the team knows of, lying about for anyone to take from.</summary>
-public class BotGrenadeCrate
+/// <summary>A crate of grenades or of rockets the team knows of, lying about for anyone to take from.</summary>
+public class BotSupplyCrate
 {
     public string Id { get; set; } = string.Empty;
     public BotPoint Position { get; set; }
-    /// <summary>Grenades left in it.</summary>
+    /// <summary>How many are left in it.</summary>
     public int Charges { get; set; }
 }
 
@@ -157,6 +159,8 @@ public class BotEnemy
     /// Turrets has it only once someone has seen it.
     /// </summary>
     public bool IsGunner { get; set; }
+    /// <summary>A soldier seen carrying a rocket, or who has just fired one (seen or heard).</summary>
+    public bool HasRocket { get; set; }
 }
 
 /// <summary>A villager in sight who hasn't joined anyone.</summary>
@@ -185,7 +189,8 @@ public class BotTurnRequest
     public List<BotVehicle> Vehicles { get; set; } = [];
     public List<BotEnemy> Enemies { get; set; } = [];
     public List<BotVillager> Villagers { get; set; } = [];
-    public List<BotGrenadeCrate> GrenadeCrates { get; set; } = [];
+    public List<BotSupplyCrate> GrenadeCrates { get; set; } = [];
+    public List<BotSupplyCrate> RocketCrates { get; set; } = [];
     public List<BotTurretCrate> TurretCrates { get; set; } = [];
     public List<BotTurret> Turrets { get; set; } = [];
     public List<BotBase> Bases { get; set; } = [];
@@ -206,7 +211,7 @@ public enum BotOrderKind
     Fire,
     /// <summary>Soldiers stop and watch towards the first of Points through binoculars, holding fire.</summary>
     Spot,
-    /// <summary>Soldiers without a grenade each take one from the crate Target. Points is ignored.</summary>
+    /// <summary>Soldiers each take a grenade, or a rocket, from the crate Target, unless they have one. Points is ignored.</summary>
     Arm,
     /// <summary>
     /// Soldiers put up what is in the crate Target at the first of Points (or right by it, where there

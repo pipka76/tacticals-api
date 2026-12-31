@@ -6,8 +6,8 @@ namespace tacticals_bot_server.Brains;
 /// The heli, for an army that has one. First it races men to the villagers' camp and drops them just
 /// short of it (Airlift). From then on, with only its pilot, it is the team's eyes (Scout): it hovers
 /// ahead of the attackers, or over the base when that is attacked or nobody is out, looking the way
-/// the enemy is; what it sees the guns can shell. Only turrets reach it up there, so it keeps out of
-/// the range of every one the team has seen or heard, on its way too (FlyWay).
+/// the enemy is; what it sees the guns can shell. Turrets and rockets reach it up there, so it keeps out of
+/// the range of every one the team has seen or heard, on its way too (FlyWay). A second one watches over the base.
 /// </summary>
 public partial class RuleBrain
 {
@@ -21,6 +21,13 @@ public partial class RuleBrain
     private const float DROP_CLEAR = 70f;
     /// <summary>A turret reaches aircraft at 150 m.</summary>
     private const float FLAK_REACH = 170f;
+    /// <summary>
+    /// A rocket is fired from up to 120 m, and is there within three seconds: too fast to get out of the way of
+    /// with one order a second, so all that helps is to stay out of reach. He goes on walking meanwhile.
+    /// </summary>
+    private const float ROCKET_REACH = 140f;
+    /// <summary>So long after he was last seen with it, or fired it, he is taken to be about there.</summary>
+    private const double ROCKET_SECONDS = 60;
     /// <summary>One we have only heard is taken to be there for so long.</summary>
     private const double FLAK_SECONDS = 240;
     /// <summary>
@@ -42,6 +49,7 @@ public partial class RuleBrain
     private const int PILOT_SPARE = 7;
     private const int PILOT_LEAVES = 3;
     private const float MAP_EDGE = 5f;
+    private const float FLAK_MOVED = 40f;
     private const double CAMP_WAIT_FOR_LIFT = 150;
 
     private enum AirliftStage { Waiting, Boarding, Flying, Over }
@@ -52,11 +60,15 @@ public partial class RuleBrain
     /// <summary>Those told to get into the heli, until they are out again or it flies as our scout.</summary>
     private readonly HashSet<string> _riders = new();
     private BotPoint? _drop;
-    /// <summary>Turrets that would shoot it down, and when each was last known to be manned.</summary>
-    private readonly List<(BotPoint At, double Time)> _flak = new();
-    private BotPoint? _station;
-    /// <summary>The heli's last order, where it leads, and when it was given.</summary>
-    private (string Goal, BotPoint To, double At)? _heliTold;
+    /// <summary>What would shoot it down up to Reach: a turret, or Man with a rocket; and when it was last known to be there.</summary>
+    private readonly record struct Flak(BotPoint At, double Time, float Reach, string? Man = null);
+    private readonly List<Flak> _flak = new();
+    /// <summary>Where each heli hovers.</summary>
+    private readonly Dictionary<string, BotPoint> _stations = new();
+    /// <summary>Each heli's last order, what it had to keep away from, where it leads, and when it was given.</summary>
+    private readonly Dictionary<string, (string Goal, string Flak, BotPoint To, double At)> _heliTold = new();
+    /// <summary>Between two helis over the same place.</summary>
+    private const float SCOUT_APART = 50f;
 
     private BotUnit? OurHeli => _turn.Units.FirstOrDefault(u => u.Kind == BotUnitKind.Heli);
 
@@ -71,11 +83,16 @@ public partial class RuleBrain
     {
         foreach (var nest in _nests)
         {
-            _flak.RemoveAll(f => f.At.DistanceTo(nest.Position) < GUNNER_SPOT);
-            _flak.Add((nest.Position, _turn.Time));
+            _flak.RemoveAll(f => f.Man == null && f.At.DistanceTo(nest.Position) < GUNNER_SPOT);
+            _flak.Add(new Flak(nest.Position, _turn.Time, FLAK_REACH));
         }
-        _flak.RemoveAll(f => _turn.Time - f.Time > FLAK_SECONDS
-            || _turn.Turrets.Any(t => !t.IsManned && t.Position.DistanceTo(f.At) < GUNNER_SPOT));
+        foreach (var enemy in _turn.Enemies.Where(e => e.HasRocket))
+        {
+            _flak.RemoveAll(f => f.Man == enemy.Id);
+            _flak.Add(new Flak(enemy.Position, _turn.Time, ROCKET_REACH, enemy.Id));
+        }
+        _flak.RemoveAll(f => _turn.Time - f.Time > (f.Man == null ? FLAK_SECONDS : ROCKET_SECONDS)
+            || f.Man == null && _turn.Turrets.Any(t => !t.IsManned && t.Position.DistanceTo(f.At) < GUNNER_SPOT));
     }
 
     /// <summary>Gets men into the heli and drops them at the camp. Later on only finds it a new pilot.</summary>
@@ -109,7 +126,7 @@ public partial class RuleBrain
             _airlift = AirliftStage.Boarding;
             _wasAirlift = true;
         }
-        else if (_airlift == AirliftStage.Over && OurHeli == null && parked != null && _riders.Count == 0
+        else if (_airlift == AirliftStage.Over && _assault == AssaultStage.Over && OurHeli == null && parked != null && _riders.Count == 0
             && free.Count >= PILOT_SPARE && !IsEnemyNear(parked.Position, GUN_CLEAR)
             && free.Where(s => s.State != BotUnitState.Fighting && s.Position.DistanceTo(parked.Position) < ARM_REACH)
                 .MinBy(s => s.Position.DistanceTo(parked.Position)) is { } pilot)
@@ -184,21 +201,29 @@ public partial class RuleBrain
     }
 
     /// <summary>Flies the men there round any turret and drops them; with nowhere to go, back at home.</summary>
-    private void DropAt(BotUnit heli, BotPoint? spot, BotBase home)
+    private void DropAt(BotUnit heli, BotPoint? spot, BotBase home, bool mindsBases = false)
     {
         var to = spot ?? home.Position;
-        var way = FlyWay(heli.Position, to) ?? [to];
+        var way = FlyWay(heli.Position, to, mindsBases) ?? [to];
         if (way.Count > 1)
             TellHeli(heli, BotOrderKind.Move, "to the drop", way);
         else
             TellHeli(heli, BotOrderKind.Deploy, "drop", way);
     }
 
-    /// <summary>Keeps the heli where it sees most and nothing reaches it.</summary>
+    /// <summary>Keeps the first heli ahead of the group and any other over the base, unless they are carrying men.</summary>
     private void Scout(BotBase home, BotPoint? target, bool attacked)
     {
-        if (IsAirlifting || OurHeli is not { } heli)
+        if (IsAirlifting || _assault is AssaultStage.Loading or AssaultStage.Flying)
             return;
+        var helis = _turn.Units.Where(u => u.Kind == BotUnitKind.Heli).ToList();
+        for (int i = 0; i < helis.Count; i++)
+            Scout(helis[i], i, home, target, attacked);
+    }
+
+    /// <summary>Keeps a heli where it sees most and nothing reaches it.</summary>
+    private void Scout(BotUnit heli, int number, BotBase home, BotPoint? target, bool attacked)
+    {
 
         // Someone who shouldn't be in there any more: a session picked up half way.
         if (heli.Passengers > 1 && _riders.Count == 0)
@@ -208,26 +233,36 @@ public partial class RuleBrain
         }
 
         // A last man up in the air would keep the battle going for ever, and he is needed down here.
-        if (_turn.Units.Count(u => u.Kind == BotUnitKind.Soldier && u.Carrier != heli.Id) < PILOT_LEAVES)
+        if (_turn.Units.Count(u => u.Kind == BotUnitKind.Soldier && _turn.Units.All(h => h.Kind != BotUnitKind.Heli || h.Id != u.Carrier)) < PILOT_LEAVES)
         {
-            if (_heliTold?.Goal != "get out" || (heli.State == BotUnitState.Idle && _turn.Time - _heliTold.Value.At > REPEAT_SECONDS))
+            if (!_heliTold.TryGetValue(heli.Id, out var last) || last.Goal != "get out" || (heli.State == BotUnitState.Idle && _turn.Time - last.At > REPEAT_SECONDS))
             {
                 _orders.Add(new BotOrder { Kind = BotOrderKind.Exit, Units = [heli.Id], Points = [home.Position] });
-                _heliTold = ("get out", home.Position, _turn.Time);
+                _heliTold[heli.Id] = ("get out", string.Empty, home.Position, _turn.Time);
             }
             return;
         }
 
-        bool isOut = !attacked && _group != null && target != null;
-        var anchor = isOut ? _group!.Value : home.Position;
+        var group = _group ?? _landed;
+        bool isOut = number == 0 && !attacked && group != null && target != null;
+        var anchor = isOut ? group!.Value : home.Position;
         var towards = isOut ? target!.Value
             : _turn.Enemies.Where(e => IsFresh(e) && e.Position.DistanceTo(home.Position) < ALARM_RADIUS)
                 .MinBy(e => e.Position.DistanceTo(home.Position))?.Position ?? _routes.Middle;
+        // One looks out for the gun, another too while there is a second enemy base; else that one watches over ours.
+        bool isPosted = false;
+        if (_assault == AssaultStage.Posted && !attacked)
+        {
+            var bases = _turn.Bases.Where(b => !b.IsMine && !b.HasFallen).OrderBy(b => target is { } t ? b.Position.DistanceTo(t) : 0f).ToList();
+            if (isPosted = number < bases.Count)
+                (anchor, towards) = (PostOf(home), bases[number].Position);
+        }
         var front = Towards(anchor, towards);
+        anchor = new BotPoint(anchor.X - front.Y * number * SCOUT_APART, anchor.Y + front.X * number * SCOUT_APART);
 
         BotPoint? best = null;
         List<BotPoint>? way = null;
-        for (float lead = Math.Min(SCOUT_LEAD, anchor.DistanceTo(towards)); lead >= -SCOUT_BACK && best == null; lead -= 15f)
+        for (float lead = Math.Min(isPosted ? POST_LOOKOUT : SCOUT_LEAD, anchor.DistanceTo(towards)); lead >= -SCOUT_BACK && best == null; lead -= 15f)
         {
             var spot = OnMap(new BotPoint(anchor.X + front.X * lead, anchor.Y + front.Y * lead));
             if (IsQuietAbove(spot) && (way = FlyWay(heli.Position, spot)) != null)
@@ -237,17 +272,18 @@ public partial class RuleBrain
         if (best is not { } next)
         {
             // Turrets reach everywhere it could be: on the ground they see it much less far.
-            _station = null;
-            var spot = _routes.OpenNear(new BotPoint(home.Position.X - front.X * SCOUT_BACK / 3, home.Position.Y - front.Y * SCOUT_BACK / 3));
+            _stations.Remove(heli.Id);
+            float across = number * SCOUT_APART / 2;
+            var spot = _routes.OpenNear(new BotPoint(home.Position.X - front.X * SCOUT_BACK / 3 - front.Y * across, home.Position.Y - front.Y * SCOUT_BACK / 3 + front.X * across));
             TellHeli(heli, BotOrderKind.Land, "land", [spot]);
             return;
         }
 
         // It stays where it is while that is good enough and still safe.
-        if (_station is { } now && now.DistanceTo(next) < SCOUT_SLACK && IsQuietAbove(now)
+        if (_stations.TryGetValue(heli.Id, out var now) && now.DistanceTo(next) < SCOUT_SLACK && IsQuietAbove(now)
             && heli.IsFlying && FlyWay(heli.Position, now) is { } still)
             (next, way) = (now, still);
-        _station = next;
+        _stations[heli.Id] = next;
 
         var runUp = OnMap(new BotPoint(next.X - front.X * SCOUT_RUN_UP, next.Y - front.Y * SCOUT_RUN_UP));
         if (way!.Count == 1 && FlyWay(heli.Position, runUp) is { } behind && IsQuietAbove(runUp))
@@ -255,11 +291,14 @@ public partial class RuleBrain
         TellHeli(heli, BotOrderKind.Move, "scout", way);
     }
 
+    /// <summary>Enemy bases none of our men has been near: there may be a turret.</summary>
+    private IEnumerable<BotPoint> UncheckedBases => _turn.Bases.Where(b => !b.IsMine && !b.HasFallen
+        && !((_group ?? _landed) is { } group && group.DistanceTo(b.Position) < BASE_CHECKED)).Select(b => b.Position);
+
     /// <summary>Whether nothing we know of, or have to expect, could hit it hovering there.</summary>
     private bool IsQuietAbove(BotPoint p) =>
-        _flak.All(f => f.At.DistanceTo(p) > FLAK_REACH)
-        && !_turn.Bases.Any(b => !b.IsMine && !b.HasFallen && b.Position.DistanceTo(p) < BASE_REACH
-            && !(_group is { } group && group.DistanceTo(b.Position) < BASE_CHECKED))
+        _flak.All(f => f.At.DistanceTo(p) > f.Reach)
+        && UncheckedBases.All(b => b.DistanceTo(p) >= BASE_REACH)
         && !_turn.Enemies.Any(e => e.Kind == BotUnitKind.Soldier && !e.IsFlying && (e.InSight || e.Age < GUESS_SECONDS)
             && e.Position.DistanceTo(p) < RIFLES_CLEAR);
 
@@ -267,23 +306,24 @@ public partial class RuleBrain
     /// Points to fly through, round every turret we know of; null when there is no such way. From
     /// inside the reach of one it leaves straight away from it.
     /// </summary>
-    private List<BotPoint>? FlyWay(BotPoint from, BotPoint to)
+    private List<BotPoint>? FlyWay(BotPoint from, BotPoint to, bool mindsBases = false)
     {
+        var dangers = mindsBases ? _flak.Concat(UncheckedBases.Select(b => new Flak(b, _turn.Time, BASE_REACH))).ToList() : _flak;
         // At the start it may be inside; from there on it only has to get no nearer.
-        bool isClear(BotPoint a, BotPoint b) => _flak.All(f =>
-            DistanceToWay(f.At, a, b) is var d && (d >= FLAK_REACH || (a == from && d >= f.At.DistanceTo(from) - 0.5f && b.DistanceTo(f.At) >= FLAK_REACH)));
+        bool isClear(BotPoint a, BotPoint b) => dangers.All(f =>
+            DistanceToWay(f.At, a, b) is var d && (d >= f.Reach || (a == from && d >= f.At.DistanceTo(from) - 0.5f && b.DistanceTo(f.At) >= f.Reach)));
 
         if (isClear(from, to))
             return [to];
 
         const int CORNERS = 16;
         var nodes = new List<BotPoint> { from, to };
-        foreach (var flak in _flak)
+        foreach (var flak in dangers)
             for (int i = 0; i < CORNERS; i++)
             {
                 // Wide enough for the straight ways between the corners to stay out of it.
-                var corner = PointAt(flak.At, i * Math.Tau / CORNERS, FLAK_REACH * 1.05f);
-                if (OnMap(corner) == corner && _flak.All(f => f.At.DistanceTo(corner) >= FLAK_REACH))
+                var corner = PointAt(flak.At, i * Math.Tau / CORNERS, flak.Reach * 1.05f);
+                if (OnMap(corner) == corner && dangers.All(f => f.At.DistanceTo(corner) >= f.Reach))
                     nodes.Add(corner);
             }
 
@@ -328,16 +368,16 @@ public partial class RuleBrain
     /// </summary>
     private void TellHeli(BotUnit heli, BotOrderKind kind, string goal, List<BotPoint> way)
     {
-        // Known turrets are part of the goal: a new one means a new way.
-        goal = $"{goal}, {_flak.Count} turrets";
-        if (_heliTold is { } told && told.Goal == goal && told.To.DistanceTo(way[^1]) < 1f)
+        // On its way a new turret, or a rocket that has moved, means a new way.
+        var flak = string.Join(' ', _flak.Select(f => f.Man == null ? "turret" : $"{f.Man} {(int)(f.At.X / FLAK_MOVED)} {(int)(f.At.Y / FLAK_MOVED)}").Order());
+        if (_heliTold.TryGetValue(heli.Id, out var told) && told.Goal == goal && told.To.DistanceTo(way[^1]) < 1f)
         {
             bool stopped = heli.State == BotUnitState.Idle && _turn.Time - told.At > REPEAT_SECONDS;
             bool isThere = kind != BotOrderKind.Deploy && heli.Position.DistanceTo(way[^1]) < 10f && heli.IsFlying == (kind != BotOrderKind.Land);
-            if (!stopped || isThere)
+            if (isThere || (!stopped && told.Flak == flak))
                 return;
         }
-        _heliTold = (goal, way[^1], _turn.Time);
+        _heliTold[heli.Id] = (goal, flak, way[^1], _turn.Time);
         _orders.Add(new BotOrder { Kind = kind, Units = [heli.Id], Points = way });
     }
 }

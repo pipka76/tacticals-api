@@ -41,6 +41,10 @@ public class BattleLine
         // From left to right as they stand now, so that nobody has to cross over.
         var row = men.OrderBy(m => Across(m.Position)).ToList();
         int files = (row.Count + 1) / 2;
+        // Whoever has a rocket stands behind his neighbour: he fires at what those in front see.
+        for (int i = 0; i + 1 < row.Count; i += 2)
+            if (row[i].HasRocket && !row[i + 1].HasRocket)
+                (row[i], row[i + 1]) = (row[i + 1], row[i]);
         for (int i = 0; i < row.Count; i++)
         {
             int rank = i % 2;

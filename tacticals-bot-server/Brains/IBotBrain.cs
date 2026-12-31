@@ -8,6 +8,9 @@ namespace tacticals_bot_server.Brains;
 /// </summary>
 public interface IBotBrain
 {
+    /// <summary>What it has set out to do, for the log.</summary>
+    string Strategy { get; }
+
     /// <summary>The battlefield; returns the army to bring (it has to fit the army grid, ArmyLimits in the game).</summary>
     ArmySetup Start(BotStartRequest request);
 
