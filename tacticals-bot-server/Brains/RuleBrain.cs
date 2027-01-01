@@ -231,8 +231,10 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
     private const float VIA_RADIUS = 60f;
     private const double ATTACK_OVER_SECONDS = 30;
     private const float COAST_CHANCE = 0.15f;
-    /// <summary>With two bases to choose from, how often it is the nearer one.</summary>
+    /// <summary>With several bases to choose from, how often it is the nearest one.</summary>
     private const float NEAREST_CHANCE = 0.6f;
+    /// <summary>Bases up to this many times as far as the nearest count as just as near: the layouts are even, but for a few metres.</summary>
+    private const float AS_NEAR = 1.1f;
 
     private const double REPEAT_SECONDS = 8;
     private const double STUCK_SECONDS = 25;
@@ -1248,7 +1250,7 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
     /// </summary>
     private void Defend(List<BotUnit> men, List<BotUnit> tanks, BotBase home)
     {
-        // The bases are in the corners: whichever way they come, it is from about there.
+        // The bases are all round the middle: whichever way they come, it is from about there.
         var front = Towards(home.Position, _routes.Middle);
         double ahead = Math.Atan2(front.Y, front.X);
 
@@ -1386,7 +1388,7 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
         || _losses.Any(l => l.At.DistanceTo(home.Position) < 2 * ON_BASE)
         || _turn.Enemies.Any(e => IsFresh(e) && e.Position.DistanceTo(home.Position) < ALARM_RADIUS);
 
-    /// <summary>An enemy base that can still be taken, mostly the nearest; the same one until it is or the attack is over.</summary>
+    /// <summary>An enemy base that can still be taken, mostly the nearest (any of those as near); the same one until it is or the attack is over.</summary>
     private int? PickTarget(BotBase home, List<BotUnit> attackers)
     {
         var open = Enumerable.Range(0, _turn.Bases.Count)
@@ -1400,7 +1402,10 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
                 _target = null;
                 return null;
             }
-            index = open[open.Count > 1 && !_plan.GoesNearest && _random.NextSingle() > NEAREST_CHANCE ? 1 : 0];
+            float reach = _turn.Bases[open[0]].Position.DistanceTo(home.Position) * AS_NEAR;
+            int near = open.Count(i => _turn.Bases[i].Position.DistanceTo(home.Position) <= reach);
+            bool goesFurther = near < open.Count && !_plan.GoesNearest && _random.NextSingle() > NEAREST_CHANCE;
+            index = open[goesFurther ? _random.Next(near, open.Count) : _random.Next(near)];
             _target = index;
         }
 

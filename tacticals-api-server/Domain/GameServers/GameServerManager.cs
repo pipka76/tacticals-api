@@ -226,7 +226,8 @@ public class GameServerManager : IHostedService
 
         var args = _options.Arguments
             .Replace("{port}", port.ToString())
-            .Replace("{battleId}", battleId.ToString());
+            .Replace("{battleId}", battleId.ToString())
+            .Replace("{players}", BattleRegistry.GetFighterCount(battleId).ToString());
 
         var process = new Process()
         {

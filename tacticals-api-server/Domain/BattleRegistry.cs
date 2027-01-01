@@ -18,9 +18,8 @@ public class BattleRegistry
 {
 	private static ConcurrentDictionary<Guid, Battle> _battles = new();
 	private static readonly object _registerLock = new();
+	/// <summary>Bots included: the game has a team for each.</summary>
 	public const int MAX_PLAYERS = 4;
-	/// <summary>The game has three teams: a fourth player shares one, which a bot can't.</summary>
-	public const int MAX_PLAYERS_WITH_BOTS = 3;
 	public const int MAX_SPECTATORS = 4;
 
 	/// <summary>Creates a battle owned by (and already joined by) the caller; null if the name is taken.</summary>
@@ -63,7 +62,7 @@ public class BattleRegistry
 
 			// A spectator sees every team's side, so nobody plays in a battle that is watched.
 			bool watched = IsWatched(battle);
-			if (watched ? battle.Peers.Count(p => p.IsSpectator) >= MAX_SPECTATORS : battle.Peers.Count >= MaxPlayers(battle))
+			if (watched ? battle.Peers.Count(p => p.IsSpectator) >= MAX_SPECTATORS : battle.Peers.Count >= MAX_PLAYERS)
 				return BattleResult.Conflict;
 
 			battle.Peers.Add(new Peer() { Id = profileId, Name = name, IsReady = watched, IsSpectator = watched });
@@ -93,8 +92,6 @@ public class BattleRegistry
 		}
 	}
 
-	private static int MaxPlayers(Battle battle) => battle.Peers.Any(p => p.IsBot) ? MAX_PLAYERS_WITH_BOTS : MAX_PLAYERS;
-
 	/// <summary>Only bots play in it; its people watch.</summary>
 	private static bool IsWatched(Battle battle) => battle.Peers.Any(p => p.IsSpectator);
 
@@ -119,7 +116,7 @@ public class BattleRegistry
 				return BattleResult.Ok;
 
 			if (battle.IsRunning || battle.Peers.Any(p => !p.IsBot && p != owner)
-				|| !spectate && FighterCount(battle) >= MAX_PLAYERS_WITH_BOTS)
+				|| !spectate && FighterCount(battle) >= MAX_PLAYERS)
 				return BattleResult.Conflict;
 
 			owner.IsSpectator = spectate;
@@ -139,7 +136,7 @@ public class BattleRegistry
 			if (battle.Owner != callerId)
 				return BattleResult.Forbidden;
 
-			if (battle.IsRunning || FighterCount(battle) >= MAX_PLAYERS_WITH_BOTS)
+			if (battle.IsRunning || FighterCount(battle) >= MAX_PLAYERS)
 				return BattleResult.Conflict;
 
 			int number = 1;
@@ -192,6 +189,18 @@ public class BattleRegistry
 		lock (battle)
 		{
 			return battle.Peers.Any(p => p.Id == profileId);
+		}
+	}
+
+	/// <summary>How many play in it, bots included and spectators not; 0 if there is no such battle.</summary>
+	public static int GetFighterCount(Guid id)
+	{
+		if (!_battles.TryGetValue(id, out Battle battle))
+			return 0;
+
+		lock (battle)
+		{
+			return FighterCount(battle);
 		}
 	}
 

@@ -11,8 +11,8 @@ public class GameServerOptions
     /// <summary>Godot editor binary (dev) or exported headless server binary (prod).</summary>
     public string ExecutablePath { get; set; } = string.Empty;
 
-    /// <summary>Command line; {port} and {battleId} are substituted per instance.</summary>
-    public string Arguments { get; set; } = "--headless -- --port={port} --battle={battleId}";
+    /// <summary>Command line; {port}, {battleId} and {players} (how many play, which the map is laid out for) are substituted per instance.</summary>
+    public string Arguments { get; set; } = "--headless -- --port={port} --battle={battleId} --players={players}";
 
     /// <summary>Working directory of the game process; relative paths resolve against the API content root.</summary>
     public string WorkingDirectory { get; set; } = ".";
