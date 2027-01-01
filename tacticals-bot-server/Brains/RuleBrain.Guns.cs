@@ -5,7 +5,8 @@ namespace tacticals_bot_server.Brains;
 /// <summary>
 /// The guns. Each works on its own: its own place, well apart from any other gun, so that no shell reaches
 /// two (LeavesOther), its own target and its own pace (FireGuns). Everyone hears where one fires from, so after
-/// every shot it moves a little way, while it is loading anyway (ShiftsAfterShot).
+/// every shot it moves a little way, while it is loading anyway (ShiftsAfterShot). At someone walking it fires
+/// ahead of him, since the shell is on its way for up to eight seconds (AimAt).
 /// </summary>
 public partial class RuleBrain
 {
@@ -18,6 +19,81 @@ public partial class RuleBrain
     /// <summary>The shell is out by then; and the move is over by then.</summary>
     private const double SHOT_SECONDS = 2;
     private const double SHIFT_SECONDS = 15;
+
+    /// <summary>As Artillery's: what its shells fly at, and what pulls them down.</summary>
+    private const float SHELL_SPEED = 64f;
+    private const float GRAVITY = 9.81f;
+    /// <summary>From our turn to the shot: the order gets there, and the barrel has to come round.</summary>
+    private const double AIM_SECONDS = 2;
+    /// <summary>How he moves is read from where he was over so long; with less than the least he counts as standing.</summary>
+    private const double TRACK_SECONDS = 3;
+    private const double TRACK_LEAST = 0.9;
+    private const double WATCH_SECONDS = 1.9;
+    /// <summary>Slower than this he is only shifting about.</summary>
+    private const float TRACK_WALKS = 0.7f;
+
+    /// <summary>Where each enemy in sight has been over the last TRACK_SECONDS, oldest first.</summary>
+    private readonly Dictionary<string, List<(BotPoint At, double Time)>> _tracks = new();
+
+    private void TrackEnemies()
+    {
+        foreach (var enemy in _turn.Enemies.Where(e => e.InSight))
+        {
+            if (!_tracks.TryGetValue(enemy.Id, out var track))
+                _tracks[enemy.Id] = track = [];
+            // Out of sight in between: nobody knows what he did meanwhile.
+            if (track.Count > 0 && _turn.Time - track[^1].Time > TRACK_SECONDS)
+                track.Clear();
+            track.Add((enemy.Position, _turn.Time));
+            track.RemoveAll(p => _turn.Time - p.Time > TRACK_SECONDS);
+        }
+        foreach (var id in _tracks.Where(t => _turn.Time - t.Value[^1].Time > FRESH_SECONDS + TRACK_SECONDS).Select(t => t.Key).ToList())
+            _tracks.Remove(id);
+    }
+
+    private bool IsJustSeen(BotEnemy enemy) => enemy is { InSight: true, IsGunner: false } && enemy.Kind != BotUnitKind.Artillery
+        && _tracks.TryGetValue(enemy.Id, out var track) && track[^1].Time - track[0].Time < WATCH_SECONDS;
+
+    /// <summary>
+    /// Where to shell someone: where he will be when the shell comes down if he goes on as he did. Less far ahead
+    /// where that is too near to ours, out of range or behind trees. Who was lost a while ago, or stands, is shelled where he was.
+    /// </summary>
+    private BotPoint AimAt(BotUnit gun, BotEnemy enemy)
+    {
+        if (!IsFresh(enemy) || !_tracks.TryGetValue(enemy.Id, out var track))
+            return enemy.Position;
+        double seconds = track[^1].Time - track[0].Time;
+        float moved = track[0].At.DistanceTo(track[^1].At);
+        if (seconds < TRACK_LEAST || moved / seconds < TRACK_WALKS)
+            return enemy.Position;
+        var way = Towards(track[0].At, track[^1].At);
+        double speed = Math.Min(moved / seconds, enemy.Kind == BotUnitKind.Soldier ? WALK_SPEED : TANK_SPEED);
+        double sinceSeen = enemy.InSight ? 0 : enemy.Age;
+
+        var at = enemy.Position;
+        // The further ahead, the longer the flight: three times round is near enough.
+        for (int i = 0; i < 3; i++)
+        {
+            double ahead = speed * (sinceSeen + AIM_SECONDS + FlightSeconds(gun.Position.DistanceTo(at)));
+            at = new BotPoint(enemy.Position.X + way.X * (float)ahead, enemy.Position.Y + way.Y * (float)ahead);
+        }
+        foreach (float share in new[] { 1f, 0.5f })
+        {
+            var spot = new BotPoint(enemy.Position.X + (at.X - enemy.Position.X) * share, enemy.Position.Y + (at.Y - enemy.Position.Y) * share);
+            if (OnMap(spot) == spot && CanHit(gun, spot) && IsClearOfOurs(spot))
+                return spot;
+        }
+        return enemy.Position;
+    }
+
+    /// <summary>How long a shell flies so far, over level ground, by the flatter of its two ways.</summary>
+    private static double FlightSeconds(float distance)
+    {
+        double angle = Math.Asin(Math.Min(1, GRAVITY * distance / (SHELL_SPEED * SHELL_SPEED))) / 2;
+        return distance / (SHELL_SPEED * Math.Cos(angle));
+    }
+
+    private bool IsClearOfOurs(BotPoint at) => _turn.Units.All(u => IsOverhead(u) || u.Position.DistanceTo(at) > SHELL_SAFETY);
 
     private class GunMemory
     {
@@ -135,7 +211,7 @@ public partial class RuleBrain
             && !_crews.ContainsValue(e.Id))
             // A turret stays where it is: always worth a shell, as much as a vehicle in sight.
             .Concat(_nests.Select(n => new BotEnemy { Id = n.Id, Kind = BotUnitKind.Artillery, Position = n.Position, InSight = true })).ToList();
-        var safe = known.Where(e => _turn.Units.All(u => IsOverhead(u) || u.Position.DistanceTo(e.Position) > SHELL_SAFETY)).ToList();
+        var safe = known.Where(e => IsClearOfOurs(e.Position)).ToList();
         bool isBaseClear = enemyBase is { } shelled && _line?.Stance is not (Stance.Hold or Stance.Press or Stance.FallBack)
             && _turn.Units.All(u => IsOverhead(u) || u.Position.DistanceTo(shelled) >= SHELLED_SAFETY);
 
@@ -150,9 +226,12 @@ public partial class RuleBrain
                 .ThenBy(e => others.Contains(e.Id))
                 .ThenByDescending(e => (e.Kind == BotUnitKind.Soldier ? 1 : 4) + known.Count(o => o.Position.DistanceTo(e.Position) < 10f))
                 .FirstOrDefault();
+            // Only just come into sight: a moment to see which way he goes is less than what a miss costs.
+            if (best != null && IsJustSeen(best))
+                continue;
             BotPoint at;
             if (best != null)
-                at = best.Position;
+                at = AimAt(gun, best);
             // It stops a gun on the move, so only once it is where it belongs.
             else if (isBaseClear && gun.State == BotUnitState.Idle && enemyBase is { } flag
                      && CanHit(gun, flag) && gun.Position.DistanceTo(flag) + SHELLED_RADIUS < GUN_MAX_RANGE)

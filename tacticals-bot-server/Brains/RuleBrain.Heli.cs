@@ -8,6 +8,8 @@ namespace tacticals_bot_server.Brains;
 /// ahead of the attackers, or over the base when that is attacked or nobody is out, looking the way
 /// the enemy is; what it sees the guns can shell. Turrets and rockets reach it up there, so it keeps out of
 /// the range of every one the team has seen or heard, on its way too (FlyWay). A second one watches over the base.
+/// It sees only ahead of it, so where it has nobody to go along with it doesn't stay in one place either, but
+/// looks about from one after another (Roam).
 /// </summary>
 public partial class RuleBrain
 {
@@ -67,6 +69,18 @@ public partial class RuleBrain
     private readonly Dictionary<string, BotPoint> _stations = new();
     /// <summary>Each heli's last order, what it had to keep away from, where it leads, and when it was given.</summary>
     private readonly Dictionary<string, (string Goal, string Flak, BotPoint To, double At)> _heliTold = new();
+    /// <summary>It looks out from one place for so long, then from another at least so many degrees further round, up to so many off the front.</summary>
+    private const double ROAM_LOOK_SECONDS = 8;
+    private const int ROAM_TURN = 30;
+    private const int ROAM_ARC = 75;
+    /// <summary>It is there in less than this, or something keeps it from getting there.</summary>
+    private const double ROAM_SECONDS = 60;
+    private const float ROAM_THERE = 10f;
+    private const int ROAM_TRIES = 6;
+    /// <summary>Roaming about the base or those who came down with it, it goes this far out.</summary>
+    private const float ROAM_LEAD = 110f;
+    /// <summary>Where each heli looks out from now: degrees off the front, since when, and since when it has been there.</summary>
+    private readonly Dictionary<string, (int Degrees, double Since, double? ThereSince)> _roams = new();
     /// <summary>Between two helis over the same place.</summary>
     private const float SCOUT_APART = 50f;
 
@@ -243,7 +257,8 @@ public partial class RuleBrain
             return;
         }
 
-        var group = _group ?? _landed;
+        // Those who came down somewhere need it more than those who wait at home meanwhile.
+        var group = _landed ?? _group;
         bool isOut = number == 0 && !attacked && group != null && target != null;
         var anchor = isOut ? group!.Value : home.Position;
         var towards = isOut ? target!.Value
@@ -260,14 +275,18 @@ public partial class RuleBrain
         var front = Towards(anchor, towards);
         anchor = new BotPoint(anchor.X - front.Y * number * SCOUT_APART, anchor.Y + front.X * number * SCOUT_APART);
 
-        BotPoint? best = null;
-        List<BotPoint>? way = null;
-        for (float lead = Math.Min(isPosted ? POST_LOOKOUT : SCOUT_LEAD, anchor.DistanceTo(towards)); lead >= -SCOUT_BACK && best == null; lead -= 15f)
-        {
-            var spot = OnMap(new BotPoint(anchor.X + front.X * lead, anchor.Y + front.Y * lead));
-            if (IsQuietAbove(spot) && (way = FlyWay(heli.Position, spot)) != null)
-                best = spot;
-        }
+        // With a group on its way it goes along, and with the base attacked it watches whoever does it.
+        bool roams = !attacked && !(isOut && _landed == null && !_holds);
+        float furthest = Math.Min(isPosted ? POST_LOOKOUT : roams ? ROAM_LEAD : SCOUT_LEAD, anchor.DistanceTo(towards));
+        var straight = front;
+        if (roams)
+            front = Turned(straight, Roam(heli, anchor, straight, furthest));
+        else
+            _roams.Remove(heli.Id);
+
+        var best = FurthestQuiet(heli, anchor, front, furthest, out var way);
+        if (best == null && roams)
+            best = FurthestQuiet(heli, anchor, front = straight, furthest, out way);
 
         if (best is not { } next)
         {
@@ -289,6 +308,60 @@ public partial class RuleBrain
         if (way!.Count == 1 && FlyWay(heli.Position, runUp) is { } behind && IsQuietAbove(runUp))
             way = [.. behind, next];
         TellHeli(heli, BotOrderKind.Move, "scout", way);
+    }
+
+    /// <summary>The furthest place ahead of the anchor, or else behind it, where nothing reaches it, and the way there.</summary>
+    private BotPoint? FurthestQuiet(BotUnit heli, BotPoint anchor, BotPoint front, float furthest, out List<BotPoint>? way)
+    {
+        way = null;
+        for (float lead = furthest; lead >= -SCOUT_BACK; lead -= 15f)
+        {
+            var spot = OnMap(new BotPoint(anchor.X + front.X * lead, anchor.Y + front.Y * lead));
+            if (IsQuietAbove(spot) && (way = FlyWay(heli.Position, spot)) != null)
+                return spot;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Which way off the front it looks out now, in degrees. Once it has looked there long enough another way,
+    /// of a few the one where it gets furthest out.
+    /// </summary>
+    private int Roam(BotUnit heli, BotPoint anchor, BotPoint front, float furthest)
+    {
+        bool isNew = !_roams.TryGetValue(heli.Id, out var roam);
+        if (!isNew)
+        {
+            if (roam.ThereSince == null && _stations.TryGetValue(heli.Id, out var station) && heli.Position.DistanceTo(station) < ROAM_THERE)
+                _roams[heli.Id] = roam = roam with { ThereSince = _turn.Time };
+            if (_turn.Time - roam.Since < ROAM_SECONDS && !(_turn.Time - roam.ThereSince > ROAM_LOOK_SECONDS))
+                return roam.Degrees;
+        }
+
+        int best = 0;
+        float bestOut = float.NegativeInfinity;
+        for (int i = 0; i < ROAM_TRIES; i++)
+        {
+            int degrees = _random.Next(-ROAM_ARC, ROAM_ARC + 1);
+            if (!isNew && Math.Abs(degrees - roam.Degrees) < ROAM_TURN)
+                continue;
+            var ahead = Turned(front, degrees);
+            float reached = FurthestQuiet(heli, anchor, ahead, furthest, out _) is { } spot
+                ? (spot.X - anchor.X) * ahead.X + (spot.Y - anchor.Y) * ahead.Y : float.MinValue;
+            if (reached <= bestOut)
+                continue;
+            (best, bestOut) = (degrees, reached);
+        }
+        // Not the old place, however near the new one is.
+        _stations.Remove(heli.Id);
+        _roams[heli.Id] = (best, _turn.Time, null);
+        return best;
+    }
+
+    private static BotPoint Turned(BotPoint direction, int degrees)
+    {
+        var (sin, cos) = MathF.SinCos(degrees * MathF.PI / 180f);
+        return new BotPoint(direction.X * cos - direction.Y * sin, direction.X * sin + direction.Y * cos);
     }
 
     /// <summary>Enemy bases none of our men has been near: there may be a turret.</summary>

@@ -376,6 +376,7 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
         _startedAt ??= turn.Time;
         Remember();
         CountKills();
+        TrackEnemies();
         _nests = turn.Turrets.Where(t => t.IsManned && turn.Units.All(u => u.Carrier != t.Id))
             // One only heard so far; of one we have seen we know better whether it is still manned.
             .Concat(turn.Enemies.Where(e => e.IsGunner && turn.Turrets.All(t => t.Position.DistanceTo(e.Position) > GUNNER_SPOT))
