@@ -41,9 +41,12 @@ public partial class RuleBrain
     /// <summary>This far round the base from where the others come is as good as right behind it.</summary>
     private const double LANDING_ANGLE = 100;
     /// <summary>
-    /// Their turret stands this far from the flag: it reaches 80 m, and the defenders, up to 52 m out, see 50.
+    /// Their turret stands this far from the flag: its gunner sees 110 m, so the flag is in his view, and the
+    /// defenders, up to 52 m out, fire their rifles to 50.
     /// </summary>
-    private const float ASSAULT_TURRET = 72f;
+    private const float ASSAULT_TURRET = 100f;
+    /// <summary>And this far from every turret of theirs: out of its range.</summary>
+    private const float ASSAULT_TURRET_CLEAR = TURRET_RANGE + 5f;
     private const float ASSAULT_TURRET_SPOT = 30f;
     /// <summary>The others stand so far in front of it while it goes up.</summary>
     private const float SCREEN_LEAD = 8f;
@@ -347,7 +350,7 @@ public partial class RuleBrain
         var crate = turret != null ? null : _turn.TurretCrates
             .Where(c => c.Position.DistanceTo(middle) < ARM_REACH && (c.Dragger == null || men.Any(m => m.Id == c.Dragger)))
             .MinBy(c => c.Position.DistanceTo(middle));
-        if (turret == null && _nests.Any(n => _assaultTurret is { } spot && n.Position.DistanceTo(spot) < NEST_REACH))
+        if (turret == null && _nests.Any(n => _assaultTurret is { } spot && n.Position.DistanceTo(spot) < ASSAULT_TURRET_CLEAR))
             _assaultTurret = null;
         _assaultTurret ??= PickAssaultTurret(goal.Position, middle);
         // Crates under a parachute aren't told of, so there may be one yet.
@@ -380,7 +383,7 @@ public partial class RuleBrain
         foreach (int degrees in new[] { 0, 20, -20, 40, -40 })
         {
             var spot = _routes.OpenNear(PointAt(goal, angle + degrees * Math.PI / 180, ASSAULT_TURRET));
-            if (spot.DistanceTo(goal) is > ASSAULT_TURRET - 10f and < ASSAULT_TURRET + 6f && _nests.All(n => n.Position.DistanceTo(spot) > NEST_REACH))
+            if (spot.DistanceTo(goal) is > ASSAULT_TURRET - 10f and < ASSAULT_TURRET + 6f && _nests.All(n => n.Position.DistanceTo(spot) > ASSAULT_TURRET_CLEAR))
                 return spot;
         }
         return null;

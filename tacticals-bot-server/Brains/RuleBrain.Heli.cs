@@ -19,8 +19,8 @@ public partial class RuleBrain
     private static readonly float[] DROP_SHORT = [25f, 60f, 100f, 140f];
     /// <summary>Under a parachute they can't shoot back: never this near an enemy we know of.</summary>
     private const float DROP_CLEAR = 70f;
-    /// <summary>A turret reaches aircraft at 150 m.</summary>
-    private const float FLAK_REACH = 170f;
+    /// <summary>It keeps a little further off a turret than that fires.</summary>
+    private const float FLAK_REACH = TURRET_RANGE + 20f;
     /// <summary>
     /// A rocket is fired from up to 120 m, and is there within three seconds: too fast to get out of the way of
     /// with one order a second, so all that helps is to stay out of reach. He goes on walking meanwhile.
@@ -34,7 +34,7 @@ public partial class RuleBrain
     /// An enemy base mostly has one we don't know of yet, up to 42 m off its flag. It is kept off that
     /// too, until our men are this near the base without having heard any.
     /// </summary>
-    private const float BASE_REACH = 200f;
+    private const float BASE_REACH = TURRET_RANGE + TURRET_MAX + 8f;
     private const float BASE_CHECKED = 100f;
     /// <summary>Rifles reach a heli within about 30 m across the ground.</summary>
     private const float RIFLES_CLEAR = 100f;

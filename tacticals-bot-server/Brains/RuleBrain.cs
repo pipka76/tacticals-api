@@ -180,10 +180,12 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
     private const double TURRET_SECONDS = 150;
     /// <summary>A gunner stands this near the middle of his turret.</summary>
     private const float GUNNER_SPOT = 3f;
-    /// <summary>A turret fires at 80 m; the men wait for it to fall this far from it.</summary>
-    private const float NEST_REACH = 95f;
+    /// <summary>So far a turret fires, at the ground and at aircraft (BrowningTurret.RANGE).</summary>
+    private const float TURRET_RANGE = 120f;
+    /// <summary>The men wait this far from it for it to fall: the nearest of their line is out of its range too.</summary>
+    private const float NEST_REACH = TURRET_RANGE + 15f;
     /// <summary>One known this near the group, or the base it goes for, is in its way.</summary>
-    private const float NEST_NEAR = 130f;
+    private const float NEST_NEAR = NEST_REACH + 35f;
     /// <summary>A rifle reaches 50 m, and the gunner stands in the open: this near they shoot him rather than turn their backs.</summary>
     private const float NEST_FIGHT = 55f;
     /// <summary>What it counts for next to a soldier, on top of its gunner.</summary>
@@ -194,7 +196,7 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
     private const double ARM_SECONDS = 45;
 
     /// <summary>
-    /// How far in front of the men the tanks go: a tank fires at 70 m, a soldier sees to 50, so from
+    /// How far in front of the men the tanks go: a tank fires at 70 m, a soldier to 50, so from
     /// behind the men it would never get to shoot. And what hits a tank kills whoever is within 7 m.
     /// </summary>
     private const float TANK_LEAD = 20f;
@@ -264,6 +266,8 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
     /// <summary>The one the group is kept off by, for the tanks to go for.</summary>
     private BotPoint? _nest;
     private double _nestSeconds;
+    /// <summary>How long the line that is falling back may take over it.</summary>
+    private double _fallBackSeconds = TANK_FALL_BACK_SECONDS;
     private double? _startedAt;
     /// <summary>Where and when we lost someone, as long as it says something about who is near there.</summary>
     private readonly List<(BotPoint At, double Time)> _losses = new();
@@ -871,7 +875,7 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
         bool isInNestReach = _nests.Any(n => men.Any(m => m.Position.DistanceTo(n.Position) < NEST_REACH - TANK_SLACK));
         // Away from a tank or a turret all the way, or they would stop in the middle of its field of fire.
         if (_line is { Stance: Stance.FallBack } away && (enemyTanks.Count > 0 || isInNestReach)
-            && middle.DistanceTo(away.Middle) > TANK_SLACK && _turn.Time - away.Since < TANK_FALL_BACK_SECONDS)
+            && middle.DistanceTo(away.Middle) > TANK_SLACK && _turn.Time - away.Since < _fallBackSeconds)
             return Stance.FallBack;
         // No sooner than it can have made a difference.
         if (_line is { Stance: Stance.Hold or Stance.Press or Stance.FallBack } line && _turn.Time - line.Since < STANCE_SECONDS)
@@ -928,7 +932,7 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
             Stance.March => middle.DistanceTo(line.Middle) < BOUND / 4 || age > BOUND_SECONDS,
             Stance.Press => age > STANCE_SECONDS,
             // Still a tank after them: on from here.
-            Stance.FallBack => age > TANK_FALL_BACK_SECONDS,
+            Stance.FallBack => age > _fallBackSeconds,
             _ => false,
         };
     }
@@ -957,7 +961,10 @@ public partial class RuleBrain(string? strategy = null) : IBotBrain
                 {
                     _fellBackAt = _turn.Time;
                     var gun = guns.MinBy(g => g.Position.DistanceTo(middle));
-                    to = Along(_routes.Find(middle, gun?.Position ?? home.Position), middle, FALL_BACK_BOUND);
+                    // Near a turret it takes more than that to get out of its range.
+                    float bound = _nests.Select(n => NEST_REACH - n.Position.DistanceTo(middle)).Append(FALL_BACK_BOUND).Max();
+                    _fallBackSeconds = Math.Max(TANK_FALL_BACK_SECONDS, bound / WALK_SPEED);
+                    to = Along(_routes.Find(middle, gun?.Position ?? home.Position), middle, bound);
                 }
                 break;
         }
